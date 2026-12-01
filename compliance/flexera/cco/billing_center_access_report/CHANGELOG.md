@@ -1,5 +1,10 @@
 # Changelog
 
+## v3.2.5
+
+- Updated API requests to use the newer Flexera IAM API instead of the deprecated GRS API. Functionality unchanged.
+- Group member user names no longer include placeholder text such as "null" when a first or last name is not set.
+
 ## v3.2.4
 
 - Added input sanitization to trim leading and trailing whitespace from string and list parameter values.

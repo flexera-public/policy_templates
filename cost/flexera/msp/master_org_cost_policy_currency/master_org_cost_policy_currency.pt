@@ -17,7 +17,7 @@ severity "low"
 category "Cost"
 default_frequency "weekly"
 info(
-  version: "2.0.6",
+  version: "2.0.7",
   provider: "Flexera",
   service: "Cloud Cost Optimization",
   policy_set: "Managed Service Provider",
@@ -87,46 +87,92 @@ end
 # Datasources & Scripts
 ###############################################################################
 
-datasource "ds_session" do
+# Get region-specific Flexera API endpoints
+datasource "ds_flexera_api_hosts" do
+  run_script $js_flexera_api_hosts, rs_optima_host
+end
+
+script "js_flexera_api_hosts", type: "javascript" do
+  parameters "rs_optima_host"
+  result "result"
+  code <<-'EOS'
+  host_table = {
+    "api.optima.flexeraeng.com": {
+      api: "api.flexera.com",
+      flexera: "api.flexera.com",
+      fsm: "api.fsm.flexeraeng.com",
+      grs: "grs-front.iam-us-east-1.flexeraeng.com",
+      ui: "app.flexera.com",
+      tld: "flexera.com"
+    },
+    "api.optima-eu.flexeraeng.com": {
+      api: "api.flexera.eu",
+      flexera: "api.flexera.eu",
+      fsm: "api.fsm-eu.flexeraeng.com",
+      grs: "grs-front.eu-central-1.iam-eu.flexeraeng.com",
+      ui: "app.flexera.eu",
+      tld: "flexera.eu"
+    },
+    "api.optima-apac.flexeraeng.com": {
+      api: "api.flexera.au",
+      flexera: "api.flexera.au",
+      fsm: "api.fsm-apac.flexeraeng.com",
+      grs: "grs-front.ap-southeast-2.iam-apac.flexeraeng.com",
+      ui: "app.flexera.au",
+      tld: "flexera.au"
+    },
+    "api.optima.flexeraengdev.com": {
+      api: "api.flexeratest.com",
+      flexera: "api.flexeratest.com",
+      fsm: "api.fsm.flexeraengdev.com",
+      grs: "grs-front.iam-us-east-1.flexeraengdev.com",
+      ui: "app.flexeratest.com",
+      tld: "flexeratest.com"
+    }
+  }
+
+  result = host_table[rs_optima_host]
+EOS
+end
+
+datasource "ds_current_user" do
   request do
     auth $auth_flexera
-    host rs_cm_host
-    path "/api/sessions"
-    query "view", "whoami"
-    header "X-Api-Version", "1.5"
+    host val($ds_flexera_api_hosts, "flexera")
+    path "/iam/v1/users/me"
+    header "User-Agent", "RS Policies"
   end
   result do
-    field "userid", join(["/grs/users/", last(split(first(jmes_path(response, "links[?rel == 'user'].href")), '/'))])
+    encoding "json"
+    field "id", jmes_path(response, "id")
   end
 end
 
 datasource "ds_current_user_organizations" do
   request do
-    run_script $js_current_user_organizations, $ds_session
+    run_script $js_current_user_organizations, $ds_current_user, $ds_flexera_api_hosts
   end
   result do
-    collect jmes_path(response, "orgs") do
-      field "href", jmes_path(col_item, "href")
-      field "org_id", last(split(jmes_path(col_item, "href"), "/"))
+    encoding "json"
+    collect jmes_path(response, "values[*]") do
+      field "id", jmes_path(col_item, "id")
       field "name", jmes_path(col_item, "name")
-      field "cluster", jmes_path(col_item, "starts_with(legacy.account_url, 'https://us-3') && '3' || starts_with(legacy.account_url, 'https://us-4') && '4'")
     end
   end
 end
 
 script "js_current_user_organizations", type: "javascript" do
-  parameters "ds_session"
+  parameters "ds_current_user", "ds_flexera_api_hosts"
   result "request"
   code <<-'EOS'
-    var request = {
-      "auth": "auth_flexera",
-      "verb": "GET",
-      "host": "governance.rightscale.com",
-      "path": ds_session["userid"],
-      "headers": {"X-Api-Version": "2.0" },
-      "query_params":{"view":"extended"}
-    }
-  EOS
+  var request = {
+    "auth": "auth_flexera",
+    "verb": "GET",
+    "host": ds_flexera_api_hosts["flexera"],
+    "path": "/iam/v1/users/" + ds_current_user["id"] + "/orgs",
+    "headers": { "User-Agent": "RS Policies" }
+  }
+EOS
 end
 
 datasource "ds_filtered_rejected_organizations" do
@@ -139,7 +185,13 @@ script "js_filtered_rejected_organizations", type: "javascript" do
   code <<-'EOS'
     // Remove any leading/trailing whitespace the user may have accidentally entered
     param_exclude_organizations = _.compact(_.map(param_exclude_organizations, function(item) { return item.trim() }))
-    var results = _.reject(ds_current_user_organizations, function(org){
+
+    // The IAM API returns organization IDs as numbers, but the rest of the policy template expects strings
+    var organizations = _.map(ds_current_user_organizations, function(org) {
+      return { org_id: String(org["id"]), name: org["name"] }
+    })
+
+    var results = _.reject(organizations, function(org){
       return _.contains(param_exclude_organizations, org["name"])
     })
   EOS
@@ -164,10 +216,8 @@ script "js_filtered_user_organizations", type: "javascript" do
       var conversion_rate = ds_currency_conversion["rates"][org_currency_code]
 
       results.push({
-        href: org.href,
         org_id: org_id,
         name: org.name,
-        cluster: org.cluster,
         currency: org_currency_code[0],
         conversion_rate: conversion_rate
       })

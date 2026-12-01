@@ -1,5 +1,9 @@
 # Changelog
 
+## v2.0.8
+
+- Updated API requests to use the newer Flexera IAM API instead of the deprecated GRS API. Functionality unchanged.
+
 ## v2.0.7
 
 - Fixed an issue where the weekly and monthly spend change percentages could show an invalid value when there was no prior period spend to compare against.
