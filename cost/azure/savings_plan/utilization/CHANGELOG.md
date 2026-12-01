@@ -1,6 +1,7 @@
 # Changelog
 
 ## v0.2.4
+
 - Fixed an issue where Savings Plan orders were not retrieved due to billing profile ID mismatches.
 
 ## v0.2.3
