@@ -8,7 +8,7 @@ category "Compliance"
 severity "low"
 default_frequency "daily"
 info(
-  version: "3.2.4",
+  version: "3.2.5",
   provider: "Flexera",
   service: "Cloud Cost Optimization",
   policy_set: "Cloud Cost Optimization",
@@ -207,7 +207,8 @@ script "js_id_groups", type: "javascript" do
       bc_name: item["bc_name"],
       inherited: item["inherited"],
       group_name: item["user_name"],
-      group_href: item["user_href"]
+      group_href: item["user_href"],
+      group_id: _.last(item["user_href"].split("/"))
     }
   })
 EOS
@@ -217,19 +218,17 @@ datasource "ds_users_in_groups" do
   iterate $ds_id_groups
   request do
     auth $auth_flexera
-    host "governance.rightscale.com"
-    path val(iter_item, "group_href")
-    query "view", "extended"
-    header "X-Api-Version", "2.0"
+    host val($ds_flexera_api_hosts, "flexera")
+    path join(["/iam/v1/orgs/", rs_org_id, "/groups/", val(iter_item, "group_id"), "/memberships"])
     header "User-Agent", "RS Policies"
   end
   result do
     encoding "json"
-    collect jmes_path(response, "users[*]") do
-      field "user_href", jmes_path(col_item, "href")
-      field "user_email", jmes_path(col_item, "email")
-      field "first_name", jmes_path(col_item, "first_name")
-      field "last_name", jmes_path(col_item, "last_name")
+    collect jmes_path(response, "[*]") do
+      field "user_id", jmes_path(col_item, "user.id")
+      field "user_email", jmes_path(col_item, "user.email")
+      field "first_name", jmes_path(col_item, "user.firstName")
+      field "last_name", jmes_path(col_item, "user.lastName")
       field "bc_id", val(iter_item, "bc_id")
       field "bc_href", val(iter_item, "bc_href")
       field "bc_name", val(iter_item, "bc_name")
@@ -307,9 +306,10 @@ script "js_incident", type: "javascript" do
           inherited: user["inherited"],
           group_name: user["group_name"],
           group_href: user["group_href"],
-          user_href: user["user_href"],
+          // IAM does not return a user href, so build it in the same format as before to keep the report unchanged
+          user_href: "/grs/users/" + user["user_id"],
           user_email: user["user_email"],
-          user_name: user["first_name"] + " " + user["last_name"],
+          user_name: _.compact([user["first_name"], user["last_name"]]).join(" "),
           policy_name: ds_applied_policy["name"],
           csv_message: csv_message
         }
