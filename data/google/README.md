@@ -6,6 +6,49 @@ Various Google-specific data assets, such as pricing data. Some assets are manua
 
 The following files are produced by scripts in [`tools/cloud_data/google/`](https://github.com/flexera-public/policy_templates/tree/master/tools/cloud_data/google) and are regenerated automatically on a weekly schedule via GitHub Actions workflows.
 
+### google_cloudsql_instance_types.json
+
+**Script:** [`tools/cloud_data/google/google_cloudsql_instance_types.py`](https://github.com/flexera-public/policy_templates/blob/master/tools/cloud_data/google/google_cloudsql_instance_types.py)
+
+**Workflow:** [`.github/workflows/generate-gcp-cloudsql-instance-types-json.yaml`](https://github.com/flexera-public/policy_templates/blob/master/.github/workflows/generate-gcp-cloudsql-instance-types-json.yaml)
+
+**Description:** A JSON array of all Google Cloud SQL machine types (tiers), in the same format as `google_compute_instance_types.json`. Data is fetched from the Cloud SQL Admin API `tiers.list` method. Cloud SQL tiers such as `db-custom-4-15360` and `db-perf-optimized-N-16` do not exist in `google_compute_instance_types.json`, so use this file in policy templates that need specifications for Cloud SQL tiers.
+
+**Note:** Requires Google Application Default Credentials with permission to list Cloud SQL tiers, and the Cloud SQL Admin API (`sqladmin.googleapis.com`) must be enabled in the project the credentials belong to. The API does not report vCPU counts or editions, so the script derives them from the tier name. Tiers with an unrecognized name are still included, with `null` for the values that could not be derived.
+
+**Structure:** Array of objects, one per Cloud SQL tier, sorted by family, vCPU count, and memory.
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `name` | string | Full tier name, e.g. `"db-perf-optimized-N-16"` |
+| `family` | string | Machine series of the tier: `"db-custom"`, `"db-n1"`, `"db-f1"`, `"db-g1"`, or `"db-perf-optimized-N"`. Every tier name starts with `db-`, so unlike Compute Engine this is not the first token of the name |
+| `variant` | string or null | Portion of the name after the family, e.g. `"16"`, `"2-8192"`, or `"standard-4"` |
+| `description` | string or null | Human-readable description including vCPU and RAM specs; `null` if the vCPU count is unknown |
+| `superseded` | null | Always `null`; present so that the format matches `google_compute_instance_types.json` |
+| `regions` | array | List of regions where this tier is available. Cloud SQL tiers are regional, so this replaces the `zones` field |
+| `specs` | object | `guestCpus`, `memoryMb`, `memoryGb`, `maximumPersistentDisksSizeGb`, `isSharedCpu`, and `edition` (`"ENTERPRISE"` or `"ENTERPRISE_PLUS"`, the same values as the `edition` setting of a Cloud SQL instance) |
+
+**Example:**
+
+```json
+{
+  "name": "db-perf-optimized-N-16",
+  "family": "db-perf-optimized-N",
+  "variant": "16",
+  "description": "16 vCPUs, 128 GB RAM",
+  "superseded": null,
+  "regions": ["europe-west1", "us-central1"],
+  "specs": {
+    "guestCpus": 16,
+    "memoryMb": 131072,
+    "memoryGb": 128,
+    "maximumPersistentDisksSizeGb": 65536,
+    "isSharedCpu": false,
+    "edition": "ENTERPRISE_PLUS"
+  }
+}
+```
+
 ### google_vertex_ai_pricing.json
 
 **Script:** [`tools/cloud_data/google/gcp_vertex_ai_pricing.py`](https://github.com/flexera-public/policy_templates/blob/master/tools/cloud_data/google/gcp_vertex_ai_pricing.py)

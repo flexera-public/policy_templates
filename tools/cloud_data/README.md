@@ -18,6 +18,7 @@ There are automated workflows that run once per week for each script and automat
 - [AWS EC2 Instance Types Workflow](https://github.com/flexera-public/policy_templates/blob/master/.github/workflows/generate-aws-ec2-instance-types-json.yaml)
 - [Azure Compute Instance Types Workflow](https://github.com/flexera-public/policy_templates/blob/master/.github/workflows/generate-azure-compute-instance-types-json.yaml)
 - [Azure VM Families Workflow](https://github.com/flexera-public/policy_templates/blob/master/.github/workflows/generate-azure-vm-families-json.yaml)
+- [Google Cloud SQL Instance Types Workflow](https://github.com/flexera-public/policy_templates/blob/master/.github/workflows/generate-gcp-cloudsql-instance-types-json.yaml)
 - [Google Compute Instance Types Workflow](https://github.com/flexera-public/policy_templates/blob/master/.github/workflows/generate-gcp-compute-instance-types-json.yaml)
 
 ### Pricing Workflows
