@@ -17,11 +17,22 @@ Every Cloud SQL tier name starts with "db-", so the first dash-separated token
 (which is the family for Compute Engine machine types) would put every tier in
 the same family. Instead, the family is the machine series of the tier:
 
-  db-custom-<vCPUs>-<memory MB>  family db-custom, Enterprise
-  db-n1-standard-<vCPUs>         family db-n1, Enterprise
-  db-n1-highmem-<vCPUs>          family db-n1, Enterprise
-  db-f1-micro, db-g1-small       families db-f1 and db-g1, Enterprise, shared core
-  db-perf-optimized-N-<vCPUs>    family db-perf-optimized-N, Enterprise Plus
+  db-n1-<shape>-<vCPUs>               family db-n1, Enterprise
+  db-f1-micro, db-g1-small            families db-f1 and db-g1, Enterprise, shared core
+  db-custom-<vCPUs>-<memory MB>       family db-custom, Enterprise
+  db-custom-N4-<vCPUs>-<memory MB>    family db-custom-N4, Enterprise
+  db-perf-optimized-<series>-<vCPUs>  family db-perf-optimized-<series>, Enterprise Plus
+  db-memory-optimized-N-<vCPUs>       family db-memory-optimized-N, Enterprise Plus
+  db-c4a-<shape>-<vCPUs>              family db-c4a, Enterprise Plus
+
+See https://cloud.google.com/sql/docs/mysql/machine-series-overview for the machine
+types of each machine series. The API does not return custom tiers (db-custom-*), so they
+are not in the output.
+
+Tiers with any other name are included if the name ends with a vCPU count, which is the
+case for all predefined tiers. Their edition is unknown, and a warning is printed so that
+a pattern for them can be added to this script. Tiers for which a plausible vCPU count
+cannot be derived are skipped, and a warning is printed for them as well.
 """
 
 import os
@@ -35,21 +46,35 @@ OUTPUT_FILENAME = "data/google/google_cloudsql_instance_types.json"
 BYTES_PER_MB = 1024 ** 2
 BYTES_PER_GB = 1024 ** 3
 
+# Range of memory per vCPU in GB that is considered valid. It is used to detect vCPU counts that
+# were wrongly derived from the name of a tier. Known tiers range from 0.6 GB to 32 GB per vCPU.
+MIN_GB_PER_CPU = 0.25
+MAX_GB_PER_CPU = 64
+
 # Naming schemes of Cloud SQL tiers, as (pattern, edition, is_shared_cpu).
 # Edition values match the "edition" setting of Cloud SQL instances.
 TIER_PATTERNS = [
     (
-        re.compile(r"^(?P<family>db-custom)-(?P<cpus>\d+)-(?P<memory_mb>\d+)$"),
-        "ENTERPRISE",
-        False
-    ),
-    (
-        re.compile(r"^(?P<family>db-perf-optimized-N)-(?P<cpus>\d+)$", re.IGNORECASE),
+        re.compile(r"^(?P<family>db-perf-optimized-[A-Za-z0-9]+)-(?P<cpus>\d+)$"),
         "ENTERPRISE_PLUS",
         False
     ),
+    (
+        re.compile(r"^(?P<family>db-memory-optimized-[A-Za-z0-9]+)-(?P<cpus>\d+)$"),
+        "ENTERPRISE_PLUS",
+        False
+    ),
+    (re.compile(r"^(?P<family>db-c4a)-[a-z]+-(?P<cpus>\d+)$"), "ENTERPRISE_PLUS", False),
     (re.compile(r"^(?P<family>db-n1)-[a-z]+-(?P<cpus>\d+)$"), "ENTERPRISE", False),
-    (re.compile(r"^(?P<family>db-[fg]1)-[a-z]+$"), "ENTERPRISE", True)
+    (
+        re.compile(r"^(?P<family>db-custom(?:-N4)?)-(?P<cpus>\d+)-(?P<memory_mb>\d+)$"),
+        "ENTERPRISE",
+        False
+    ),
+    (re.compile(r"^(?P<family>db-[fg]1)-[a-z]+$"), "ENTERPRISE", True),
+    # Any other name. The edition cannot be determined, so it is None. All predefined tiers end
+    # with their vCPU count, so that is assumed here. This must remain the last pattern.
+    (re.compile(r"^(?P<family>db-.+)-(?P<cpus>\d+)$"), None, False)
 ]
 
 
@@ -95,11 +120,17 @@ def to_int(value):
 
 
 def parse_tier_name(name):
-    """Derive family, variant, vCPU count, memory, edition, and shared core flag from a tier name."""
+    """Derive the family, variant, vCPUs, memory, edition, and shared core flag of a tier name."""
     for pattern, edition, is_shared_cpu in TIER_PATTERNS:
         match = pattern.match(name)
 
         if match:
+            if edition is None:
+                print(
+                    f"Warning: Unrecognized tier name '{name}'. Its vCPU count is assumed to be "
+                    "the number at the end of the name, and its edition is unknown."
+                )
+
             groups = match.groupdict()
             family = groups["family"]
 
@@ -113,13 +144,9 @@ def parse_tier_name(name):
                 "is_shared_cpu": is_shared_cpu
             }
 
-    print(f"Warning: Unrecognized tier name '{name}'. Its vCPU count and edition are unknown.")
-
-    parts = name.split('-')
-
     return {
-        "family": "-".join(parts[:2]) if len(parts) > 2 else name,
-        "variant": "-".join(parts[2:]) if len(parts) > 2 else None,
+        "family": name,
+        "variant": None,
         "cpus": None,
         "memory_mb": None,
         "edition": None,
@@ -127,11 +154,16 @@ def parse_tier_name(name):
     }
 
 
+def is_plausible(cpus, memory_mb):
+    """Check that a vCPU count derived from a tier name is consistent with the RAM of the tier."""
+    if not cpus or not memory_mb:
+        return False
+
+    return MIN_GB_PER_CPU <= memory_mb / 1024 / cpus <= MAX_GB_PER_CPU
+
+
 def make_description(cpus, memory_mb, is_shared_cpu):
     """Build a description in the style of the Compute Engine machine type descriptions."""
-    if cpus is None or memory_mb is None:
-        return None
-
     memory_gb = round(memory_mb / 1024, 2)
 
     if is_shared_cpu:
@@ -159,7 +191,13 @@ def main():
         # The RAM reported by the API takes precedence over the memory in the name of custom tiers
         ram_bytes = to_int(item.get("RAM"))
         memory_mb = round(ram_bytes / BYTES_PER_MB) if ram_bytes else parsed["memory_mb"]
-        memory_gb = memory_mb / 1024 if memory_mb else None
+
+        if not is_plausible(parsed["cpus"], memory_mb):
+            print(
+                f"Warning: Skipping tier '{name}' because a valid vCPU count could not be "
+                f"derived from its name (vCPUs: {parsed['cpus']}, RAM: {memory_mb} MB)."
+            )
+            continue
 
         disk_bytes = to_int(item.get("DiskQuota"))
         disk_gb = round(disk_bytes / BYTES_PER_GB) if disk_bytes else None
@@ -174,20 +212,23 @@ def main():
             "specs": {
                 "guestCpus": parsed["cpus"],
                 "memoryMb": memory_mb,
-                "memoryGb": memory_gb,
+                "memoryGb": memory_mb / 1024,
                 "maximumPersistentDisksSizeGb": disk_gb,
                 "isSharedCpu": parsed["is_shared_cpu"],
                 "edition": parsed["edition"]
             }
         }
 
+    if not data:
+        raise RuntimeError("None of the tiers returned by the Cloud SQL Admin API could be parsed.")
+
     # Sort so that the output is stable between runs and changes are easy to review
     final_data = sorted(
         data.values(),
         key=lambda tier: (
             tier["family"],
-            tier["specs"]["guestCpus"] or 0,
-            tier["specs"]["memoryMb"] or 0,
+            tier["specs"]["guestCpus"],
+            tier["specs"]["memoryMb"],
             tier["name"]
         )
     )
