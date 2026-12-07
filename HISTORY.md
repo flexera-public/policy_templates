@@ -6,6 +6,38 @@ This document contains the last 100 policy template merges for the `flexera-publ
 
 ## History
 
+### PR [#5170](https://github.com/flexera-public/policy_templates/pull/5170): FOPTS-34335 Fixed Azure Savings Plan Retrieval
+
+#### Description
+
+> Fixed Azure Expiring Savings Plans and Azure Savings Plan Utilization policies to use the full billing profile resource path constructed from `properties.systemId`, preventing Savings Plan orders from being missed due to billing profile ID mismatches.
+>
+> Documented the fixes in the respective CHANGELOG.md files.
+>
+
+#### Metadata
+
+- **Policies**: [Azure Expiring Savings Plans](https://github.com/flexera-public/policy_templates/tree/master/cost/azure/savings_plan/expiration/README.md), [Azure Savings Plan Utilization](https://github.com/flexera-public/policy_templates/tree/master/cost/azure/savings_plan/utilization/README.md)
+- **Merged At**: 2026-12-01 22:29:45 UTC
+
+---
+
+### PR [#5183](https://github.com/flexera-public/policy_templates/pull/5183): POL-1874 Remove GRS APIs from Policy Templates
+
+*Unpublished, Minor Update*
+
+#### Description
+
+> Updates the few policy templates that still use the GRS APIs to no longer use them.
+>
+
+#### Metadata
+
+- **Policies**: [Billing Center Access Report](https://github.com/flexera-public/policy_templates/tree/master/compliance/flexera/cco/billing_center_access_report/README.md)
+- **Merged At**: 2026-12-01 18:49:40 UTC
+
+---
+
 ### PR [#5148](https://github.com/flexera-public/policy_templates/pull/5148): FOPTS-34057 Fix Budget Alerts configured threshold evaluation
 
 *Bug Fix*
@@ -1786,39 +1818,6 @@ This document contains the last 100 policy template merges for the `flexera-publ
 
 - **Policies**: [Azure Storage Accounts Allowing Default Network Access](https://github.com/flexera-public/policy_templates/tree/master/security/azure/storage_network_deny/README.md)
 - **Merged At**: 2026-06-25 19:01:27 UTC
-
----
-
-### PR [#4478](https://github.com/flexera-public/policy_templates/pull/4478): POL-1765 New Policy: AWS Idle SageMaker Endpoints
-
-*New Policy Template*
-
-#### Description
-
-> - New policy template `AWS Idle SageMaker Endpoints`
-> - New script/Github workflow for retrieving and storing SageMaker pricing.
->
-
-#### Metadata
-
-- **Policies**: Not displayed due to PR with > 5 policies. Please see [Github Pull Request](https://github.com/flexera-public/policy_templates/pull/4478) for these details.
-- **Merged At**: 2026-06-22 17:16:20 UTC
-
----
-
-### PR [#4565](https://github.com/flexera-public/policy_templates/pull/4565): POL-1784 - Align region values to API identifier used in other AWS Policy Sets
-
-*Minor Update*
-
-#### Description
-
-> We noticed that the AWS Resources Under Extended Support recommendations are using display names, instead of the identifier used when interacting with APIs. This release updates the region values to use the API identifier, which aligns with other AWS Policy Sets.
->
-
-#### Metadata
-
-- **Policies**: [AWS Resources Under or Approaching Extended Support](https://github.com/flexera-public/policy_templates/tree/master/cost/aws/extended_support/README.md)
-- **Merged At**: 2026-06-18 17:41:30 UTC
 
 ---
 
