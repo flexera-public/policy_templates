@@ -1,5 +1,15 @@
 # Changelog
 
+## v0.5.0
+
+- Fixed an issue where underutilized Cloud SQL instances using `db-*` machine types, such as `db-perf-optimized-N-16` or `db-custom-2-8192`, were never given a downsize recommendation. The policy now uses Cloud SQL machine type data instead of Google Compute Engine machine type data.
+- Added support for recommending custom machine types (`db-custom-*`) for MySQL and PostgreSQL instances.
+- Recommended machine types are now always in the same Cloud SQL edition as the instance, are available in the region of the instance, and never have more vCPUs or memory than the current machine type. Shared-core machine types are no longer recommended.
+- Cross-family recommendations are now limited to machine types that use the same type of storage and support the database engine of the instance.
+- Fixed an issue where the recommended machine type was not always the cheapest one that met the criteria.
+- Fixed an issue where an instance with no CPU or memory utilization data could be recommended a size based on the data of a previously analyzed instance.
+- Fixed the "Downsize Underutilized Cloud SQL Instances" action, which now resizes the instance using the Cloud SQL API.
+
 ## v0.4.3
 
 - Fixed HTTP request headers to use properly-cased "Content-Type" instead of "content-type" so the policy engine correctly overrides its default content type.

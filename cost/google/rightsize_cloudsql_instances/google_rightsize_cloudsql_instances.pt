@@ -8,7 +8,7 @@ category "Cost"
 severity "low"
 default_frequency "weekly"
 info(
-  version: "0.4.3",
+  version: "0.5.0",
   provider: "Google",
   service: "Compute",
   policy_set: "Rightsize Database Instances",
@@ -890,18 +890,10 @@ script "js_cloudsql_costs_grouped", type: "javascript" do
 EOS
 end
 
-datasource "ds_google_instance_sizes" do
+datasource "ds_cloudsql_instance_types" do
   request do
     host "raw.githubusercontent.com"
-    path "/flexera-public/policy_templates/master/data/google/google_compute_instance_types.json"
-    header "User-Agent", "RS Policies"
-  end
-end
-
-datasource "ds_google_instance_prices" do
-  request do
-    host "raw.githubusercontent.com"
-    path "/flexera-public/policy_templates/master/data/google/google_vm_pricing.json"
+    path "/flexera-public/policy_templates/master/data/google/google_cloudsql_instance_types.json"
     header "User-Agent", "RS Policies"
   end
 end
@@ -1181,11 +1173,11 @@ EOS
 end
 
 datasource "ds_underutil_cloudsql" do
-  run_script $js_underutil_cloudsql, $ds_idle_cloudsql, $ds_cloudsql_instances_with_stats, $ds_cloudsql_costs_grouped, $ds_google_instance_sizes, $ds_google_instance_prices, $ds_currency, $ds_applied_policy, $param_stats_idle_threshold_cpu_value, $param_stats_idle_threshold_mem_value, $param_stats_underutil_threshold_cpu_value, $param_stats_underutil_threshold_mem_value, $param_stats_check_both, $param_stats_threshold, $param_stats_lookback, $param_min_savings, $param_cross_family, $param_incident_csv
+  run_script $js_underutil_cloudsql, $ds_idle_cloudsql, $ds_cloudsql_instances_with_stats, $ds_cloudsql_costs_grouped, $ds_cloudsql_instance_types, $ds_currency, $ds_applied_policy, $param_stats_idle_threshold_cpu_value, $param_stats_idle_threshold_mem_value, $param_stats_underutil_threshold_cpu_value, $param_stats_underutil_threshold_mem_value, $param_stats_check_both, $param_stats_threshold, $param_stats_lookback, $param_min_savings, $param_cross_family, $param_incident_csv
 end
 
 script "js_underutil_cloudsql", type:"javascript" do
-  parameters "ds_idle_cloudsql", "ds_cloudsql_instances_with_stats", "ds_cloudsql_costs_grouped", "ds_google_instance_sizes", "ds_google_instance_prices", "ds_currency", "ds_applied_policy", "param_stats_idle_threshold_cpu_value", "param_stats_idle_threshold_mem_value", "param_stats_underutil_threshold_cpu_value", "param_stats_underutil_threshold_mem_value", "param_stats_check_both", "param_stats_threshold", "param_stats_lookback", "param_min_savings", "param_cross_family", "param_incident_csv"
+  parameters "ds_idle_cloudsql", "ds_cloudsql_instances_with_stats", "ds_cloudsql_costs_grouped", "ds_cloudsql_instance_types", "ds_currency", "ds_applied_policy", "param_stats_idle_threshold_cpu_value", "param_stats_idle_threshold_mem_value", "param_stats_underutil_threshold_cpu_value", "param_stats_underutil_threshold_mem_value", "param_stats_check_both", "param_stats_threshold", "param_stats_lookback", "param_min_savings", "param_cross_family", "param_incident_csv"
   result "result"
   code <<-'EOS'
   csv_message = param_incident_csv == "false" ? "" : "Incident table CSV file has been attached to emails for this incident."
@@ -1215,15 +1207,126 @@ script "js_underutil_cloudsql", type:"javascript" do
     return formatted_number
   }
 
-  types_by_machinetype = {}
-  types_by_family = {}
+  var types_by_name = {}
+  var types_by_family = {}
+  var all_types = []
 
-  _.each(ds_google_instance_sizes, function(size) {
-    types_by_machinetype[size['name']] = size
+  // Tiers with missing CPU or memory info cannot be compared to an instance, so they are skipped
+  _.each(ds_cloudsql_instance_types, function(type) {
+    var specs = type['specs'] || {}
 
-    if (types_by_family[size['family']] == undefined) { types_by_family[size['family']] = [] }
-    types_by_family[size['family']].push(size)
+    if (!(specs['guestCpus'] > 0 && specs['memoryGb'] > 0)) { return }
+
+    types_by_name[type['name']] = type
+    all_types.push(type)
+
+    if (!types_by_family[type['family']]) { types_by_family[type['family']] = [] }
+    types_by_family[type['family']].push(type)
   })
+
+  // Cloud SQL list prices in USD per hour for each machine series, per vCPU and per GB of memory.
+  // Only the ratio between two prices matters, since savings are estimated from the percentage difference in list price.
+  // The hyperdisk flag marks series that use Hyperdisk Balanced storage, which cannot be switched to or from in place.
+  // The engines list is the set of database engines the series supports. A null value means all engines.
+  var series_rates = {
+    "db-n1": { cpu_price: 0.0413, mem_price: 0.007, hyperdisk: false, engines: null },
+    "db-custom": { cpu_price: 0.0413, mem_price: 0.007, hyperdisk: false, engines: ["MYSQL", "POSTGRES"] },
+    "db-custom-N4": { cpu_price: 0.0413, mem_price: 0.007, hyperdisk: true, engines: ["MYSQL", "POSTGRES"] },
+    "db-perf-optimized-N": { cpu_price: 0.0537, mem_price: 0.0091, hyperdisk: false, engines: null },
+    "db-perf-optimized-C4": { cpu_price: 0.054, mem_price: 0.009, hyperdisk: true, engines: null },
+    "db-perf-optimized-C4D": { cpu_price: 0.0609, mem_price: 0.0102, hyperdisk: true, engines: null },
+    "db-c4a": { cpu_price: 0.0537, mem_price: 0.0091, hyperdisk: true, engines: ["MYSQL", "POSTGRES"] },
+    "db-memory-optimized-N": { cpu_price: 0.0537, mem_price: 0.0161, hyperdisk: false, engines: ["SQLSERVER"] }
+  }
+
+  function engine_supported(rates, engine) {
+    return !rates['engines'] || _.contains(rates['engines'], engine)
+  }
+
+  function tier_price(family, cores, memory) {
+    var rates = series_rates[family]
+
+    if (!rates) { return null }
+
+    return cores * rates['cpu_price'] + memory * rates['mem_price']
+  }
+
+  // Limits for custom tiers, which are named db-custom-<vCPUs>-<MB> or db-custom-N4-<vCPUs>-<MB>
+  function custom_limits(family, cores) {
+    if (family == "db-custom-N4") {
+      if (cores < 2 || cores > 80 || cores % 2 != 0) { return null }
+
+      return { min_mem: 2048 * cores, max_mem: 8192 * cores, step: 1024 }
+    }
+
+    if (cores < 1 || cores > 96 || (cores != 1 && cores % 2 != 0)) { return null }
+
+    // Memory must be 0.9 to 6.5 GB per vCPU in 256 MB increments, and at least 3840 MB
+    return { min_mem: Math.max(3840, Math.ceil(cores * 18 / 5) * 256), max_mem: 6656 * cores, step: 256 }
+  }
+
+  // Returns the specs of a predefined tier from the data file or of a custom tier parsed from its name
+  function describe_tier(name) {
+    if (!name) { return null }
+
+    if (_.has(types_by_name, name)) {
+      var known = types_by_name[name]
+
+      return {
+        name: name,
+        family: known['family'],
+        edition: known['specs']['edition'],
+        cores: known['specs']['guestCpus'],
+        memory: known['specs']['memoryGb'],
+        shared: !!known['specs']['isSharedCpu']
+      }
+    }
+
+    var match = /^db-custom-(N4-)?(\d+)-(\d+)$/.exec(name)
+
+    if (match) {
+      var custom_family = match[1] ? "db-custom-N4" : "db-custom"
+      var cores = Number(match[2])
+      var mem_mb = Number(match[3])
+
+      // The memory unit of N4 custom tiers is not documented, so tiers outside of the documented range are ignored
+      if (custom_family == "db-custom-N4") {
+        var limits = custom_limits(custom_family, cores)
+        if (!limits || mem_mb < limits['min_mem'] || mem_mb > limits['max_mem']) { return null }
+      }
+
+      return { name: name, family: custom_family, edition: "ENTERPRISE", cores: cores, memory: mem_mb / 1024, shared: false }
+    }
+
+    return null
+  }
+
+  // Finds the cheapest custom tier that is smaller than the current tier and stays within the given lower bounds.
+  // For a given number of vCPUs, price only increases with memory, so the first valid shape found is the cheapest.
+  function cheapest_custom_tier(family, current_cores, current_mem_mb, min_cores, min_mem_mb, can_shrink_cpu, can_shrink_mem) {
+    for (var cores = min_cores; cores <= current_cores; cores++) {
+      var limits = custom_limits(family, cores)
+
+      if (!limits) { continue }
+
+      var mem_mb = Math.ceil(Math.max(min_mem_mb, limits['min_mem']) / limits['step']) * limits['step']
+
+      if (mem_mb > limits['max_mem'] || mem_mb > current_mem_mb) { continue }
+
+      if ((can_shrink_cpu && cores < current_cores) || (can_shrink_mem && mem_mb < current_mem_mb)) {
+        var prefix = family == "db-custom-N4" ? "db-custom-N4-" : "db-custom-"
+
+        return {
+          name: prefix + cores + "-" + mem_mb,
+          cores: cores,
+          memory: mem_mb / 1024,
+          price: tier_price(family, cores, mem_mb / 1024)
+        }
+      }
+    }
+
+    return null
+  }
 
   checking_cpu = param_stats_underutil_threshold_cpu_value != -1
   checking_mem = param_stats_underutil_threshold_mem_value != -1
@@ -1297,10 +1400,12 @@ script "js_underutil_cloudsql", type:"javascript" do
   total_savings = 0.0
 
   _.each(underutil_instances, function(instance) {
-    resourceType = instance['resourceType']
-    newResourceType = instance['resourceType']
-    family = resourceType.split('-')[0]
-    savings = 0.0
+    var resourceType = instance['resourceType']
+    var newResourceType = instance['resourceType']
+    var family = ""
+    var savings = 0.0
+    var cpu_test_stat = null
+    var mem_test_stat = null
 
     if (checking_cpu) {
       if (param_stats_threshold == "Average" && instance['cpuAverage']) {
@@ -1330,15 +1435,24 @@ script "js_underutil_cloudsql", type:"javascript" do
       }
     }
 
-    if (types_by_family[family] && types_by_machinetype[instance['resourceType']]) {
-      current_type = types_by_machinetype[instance['resourceType']]
-      current_cores = types_by_machinetype[instance['resourceType']]['specs']['guestCpus']
-      current_mem = types_by_machinetype[instance['resourceType']]['specs']['memoryGb']
-      optimal_cores = current_cores
-      optimal_mem = current_mem
+    var current_type = describe_tier(resourceType)
+    var current_rates = current_type ? series_rates[current_type['family']] : null
+    var current_price = current_rates ? tier_price(current_type['family'], current_type['cores'], current_type['memory']) : null
+
+    if (current_type) { family = current_type['family'] }
+
+    // Shared-core tiers cannot be sized down, and tiers without a known price cannot be compared
+    if (current_type && !current_type['shared'] && current_price) {
+      var current_cores = current_type['cores']
+      var current_mem = current_type['memory']
+      var current_mem_mb = Math.round(current_mem * 1024)
+      var engine = String(instance['platform'] || "").split('_')[0]
+      var optimal_cores = current_cores
+      var optimal_mem = current_mem
+      var temp_stat = null
 
       // Calculate the optimal number of cores to get CPU usage above user-specified threshold
-      if (checking_cpu) {
+      if (checking_cpu && cpu_test_stat !== null) {
         temp_stat = cpu_test_stat
 
         while (optimal_cores > 1 && temp_stat <= param_stats_underutil_threshold_cpu_value) {
@@ -1348,7 +1462,7 @@ script "js_underutil_cloudsql", type:"javascript" do
       }
 
       // Calculate the optimal GB of memory to get memory usage above user-specified threshold
-      if (checking_mem) {
+      if (checking_mem && mem_test_stat !== null) {
         temp_stat = mem_test_stat
 
         while (optimal_mem > 1 && temp_stat <= param_stats_underutil_threshold_mem_value) {
@@ -1358,53 +1472,73 @@ script "js_underutil_cloudsql", type:"javascript" do
       }
 
       // Create a list of resource types that meet the criteria
-      possible_types = []
-      possible_type_list = param_cross_family == "Yes" ? ds_google_instance_sizes : types_by_family[family]
+      var possible_types = []
+      var possible_type_list = param_cross_family == "Yes" ? all_types : (types_by_family[family] || [])
 
       _.each(possible_type_list, function(type) {
-        new_type = {
-          name: type['name'],
-          cores: type['specs']['guestCpus'],
-          memory: type['specs']['memoryGb'],
-          price: Number(ds_google_instance_prices[type['name']])
-        }
+        var specs = type['specs']
+        var rates = series_rates[type['family']]
 
-        if (checking_cpu && !checking_mem && new_type['cores'] >= optimal_cores && new_type['cores'] < current_type['specs']['guestCpus']) {
-          possible_types.push(new_type)
-        }
+        if (!rates || specs['isSharedCpu'] || !_.contains(type['regions'], instance['region'])) { return }
 
-        if (!checking_cpu && checking_mem && new_type['memory'] >= optimal_mem && new_type['memory'] < current_type['specs']['memoryGb']) {
-          possible_types.push(new_type)
-        }
+        // Other families must have the same edition and storage type, and must support the database engine
+        if (type['family'] != family && (specs['edition'] != current_type['edition'] || rates['hyperdisk'] != current_rates['hyperdisk'] || !engine_supported(rates, engine))) { return }
 
-        if (checking_cpu && checking_mem && new_type['cores'] >= optimal_cores && new_type['memory'] >= optimal_mem && (new_type['cores'] < current_type['specs']['guestCpus'] || new_type['memory'] < current_type['specs']['memoryGb'])) {
-          possible_types.push(new_type)
+        // Never increase cores or memory
+        if (specs['guestCpus'] > current_cores || specs['memoryGb'] > current_mem) { return }
+
+        if (checking_cpu && specs['guestCpus'] < optimal_cores) { return }
+        if (checking_mem && specs['memoryGb'] < optimal_mem) { return }
+
+        if ((checking_cpu && specs['guestCpus'] < current_cores) || (checking_mem && specs['memoryGb'] < current_mem)) {
+          possible_types.push({
+            name: type['name'],
+            cores: specs['guestCpus'],
+            memory: specs['memoryGb'],
+            price: tier_price(type['family'], specs['guestCpus'], specs['memoryGb'])
+          })
         }
+      })
+
+      // Custom tiers are not in the data file, so the smallest custom tier that meets the criteria is calculated
+      _.each(["db-custom", "db-custom-N4"], function(custom_family) {
+        var rates = series_rates[custom_family]
+        var allowed = family == custom_family || (param_cross_family == "Yes" && current_type['edition'] == "ENTERPRISE" && rates['hyperdisk'] == current_rates['hyperdisk'])
+
+        if (!allowed || !engine_supported(rates, engine)) { return }
+
+        var custom_tier = cheapest_custom_tier(
+          custom_family, current_cores, current_mem_mb,
+          checking_cpu ? optimal_cores : current_cores,
+          checking_mem ? Math.ceil(optimal_mem * 1024) : current_mem_mb,
+          checking_cpu, checking_mem
+        )
+
+        if (custom_tier) { possible_types.push(custom_tier) }
       })
 
       // Filter out any types that don't have a price or would be more expensive than current type
-      currentPrice = ds_google_instance_prices[resourceType]
-
-      possible_types_with_costs = _.filter(possible_types, function(type) {
-        return type['price'] && currentPrice && type['price'] < currentPrice
+      var possible_types_with_costs = _.filter(possible_types, function(type) {
+        return type['price'] && type['price'] < current_price
       })
 
       // Sort the list to grab the cheapest resource type from the list
-      if (possible_types_with_costs.length > 0) {
-        sorted_types = _.sortBy(possible_types, 'price')
-        newResourceType = sorted_types[0]['name']
-      }
+      var newPrice = current_price
 
-      newPrice = ds_google_instance_prices[newResourceType]
+      if (possible_types_with_costs.length > 0) {
+        var sorted_types = _.sortBy(possible_types_with_costs, 'price')
+        newResourceType = sorted_types[0]['name']
+        newPrice = sorted_types[0]['price']
+      }
 
       // Get current monthly cost of instance and calculate savings
       if (newResourceType != resourceType) {
-        monthly_cost = 0.0
+        var monthly_cost = 0.0
         if (ds_cloudsql_costs_grouped[instance['resourceID'].toLowerCase()]) { monthly_cost = ds_cloudsql_costs_grouped[instance['resourceID'].toLowerCase()] }
         if (ds_cloudsql_costs_grouped[instance['resourceName'].toLowerCase()]) { monthly_cost = ds_cloudsql_costs_grouped[instance['resourceName'].toLowerCase()] }
 
         // Estimate change in cost based on percentage difference of list prices
-        new_cost = monthly_cost * (newPrice / currentPrice)
+        var new_cost = monthly_cost * (newPrice / current_price)
         savings = monthly_cost - new_cost
       }
     }
@@ -2008,13 +2142,12 @@ define delete_instances($data) return $all_responses do
 end
 
 define resize_instance($instance) return $response do
-  # Update with appropriate code for a Cloud SQL Instance
-  task_label("POST " + $instance['selfLink'] + '/setMachineType')
+  task_label("PATCH " + $instance['selfLink'])
 
-  $body = '{ machineType: "zones/' + $instance['zone'] + '/machineTypes/' + $instance['newResourceType'] + '" }'
+  $body = '{ "settings": { "tier": "' + $instance['newResourceType'] + '" } }'
 
-  $response = http_post(
-    url: $instance['selfLink'] + '/setMachineType',
+  $response = http_patch(
+    url: $instance['selfLink'],
     auth: $$auth_google,
     headers: {
       "cache-control": "no-cache",
@@ -2023,22 +2156,13 @@ define resize_instance($instance) return $response do
     body: $body
   )
 
-  task_label("Post Google Cloud SQL instance response: " + $instance["resourceName"] + " " + to_json($response))
-  $$all_responses << to_json({"req": "POST " + $instance['selfLink'] + '/setMachineType', "resp": $response})
+  task_label("Patch Google Cloud SQL instance response: " + $instance["resourceName"] + " " + to_json($response))
+  $$all_responses << to_json({"req": "PATCH " + $instance['selfLink'], "resp": $response})
 
   if $response["code"] != 204 && $response["code"] != 202 && $response["code"] != 200
-    raise "Unexpected response posting Google Cloud SQL instance: "+ $instance["resourceName"] + " " + to_json($response)
+    raise "Unexpected response patching Google Cloud SQL instance: "+ $instance["resourceName"] + " " + to_json($response)
   else
-    task_label("Post Google Cloud SQL instance successful: " + $instance["resourceName"])
-  end
-
-  sleep(5)
-  call get_instance_state($instance) retrieve $state_response, $current_state
-  sleep(5)
-
-  while $current_state != "STOPPED" && $current_state != "TERMINATED" do
-    call get_instance_state($instance) retrieve $state_response, $current_state
-    sleep(5)
+    task_label("Patch Google Cloud SQL instance successful: " + $instance["resourceName"])
   end
 end
 
