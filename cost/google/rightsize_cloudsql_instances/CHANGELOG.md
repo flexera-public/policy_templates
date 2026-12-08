@@ -2,13 +2,13 @@
 
 ## v0.5.0
 
-- Fixed an issue where underutilized Cloud SQL instances using `db-*` machine types, such as `db-perf-optimized-N-16` or `db-custom-2-8192`, were never given a downsize recommendation. The policy now uses Cloud SQL machine type data instead of Google Compute Engine machine type data.
-- Added support for recommending custom machine types (`db-custom-*`) for MySQL and PostgreSQL instances.
-- Recommended machine types are now always in the same Cloud SQL edition as the instance, are available in the region of the instance, and never have more vCPUs or memory than the current machine type. Shared-core machine types are no longer recommended.
-- Cross-family recommendations are now limited to machine types that use the same type of storage and support the database engine of the instance.
-- Fixed an issue where the recommended machine type was not always the cheapest one that met the criteria.
-- Fixed an issue where an instance with no CPU or memory utilization data could be recommended a size based on the data of a previously analyzed instance.
-- Fixed the "Downsize Underutilized Cloud SQL Instances" action, which now resizes the instance using the Cloud SQL API.
+- Fixed underutilized Cloud SQL instances using `db-*` machine types (e.g. `db-perf-optimized-N-16`, `db-custom-2-8192`) never receiving downsize recommendations.
+- Added recommendations for custom machine types (`db-custom-*`) for MySQL and PostgreSQL.
+- Recommendations now stay in the instance's edition and region, never increase vCPUs or memory, and no longer include shared-core machine types.
+- Cross-family recommendations are limited to machine types with compatible storage and database engine support.
+- Savings estimates now use Cloud SQL list prices that account for database engine and zonal or regional availability.
+- Fixed the "Downsize Underutilized Cloud SQL Instances" action so it resizes the instance correctly.
+- Fixed the policy sometimes recommending the wrong machine type, or using another instance's utilization data when an instance had none.
 
 ## v0.4.3
 

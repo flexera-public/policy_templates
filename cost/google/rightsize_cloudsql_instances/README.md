@@ -28,7 +28,9 @@ The policy includes the estimated monthly savings. The estimated monthly savings
   - For idle resources, the savings is the full cost of the resource.
   - For underutilized resources, the savings is the difference of the current cost of the resource and the estimated cost of the recommended resource type.
     - The estimated cost of the recommended resource type is the current cost of the resource multiplied by the ratio of the list price of the recommended machine type to the list price of the current machine type.
-    - Machine type list prices are calculated from the Google Cloud SQL hourly price per vCPU and per GB of memory for each machine series. SQL Server license fees are not included in these calculations.
+    - Machine type list prices come from the [Google Cloud SQL Pricing](https://github.com/flexera-public/policy_templates/blob/master/data/google/google_cloudsql_pricing.json) data file, which is regenerated weekly. The prices are specific to the database engine and to whether the instance is zonal or regional (high availability). Prices for custom machine types are calculated from the per-vCPU and per-GB rates implied by that file.
+    - Machine types that are not in the pricing data file, such as N4 custom machine types or newly released machine types, use built-in hourly prices per vCPU and per GB of memory for each machine series.
+    - SQL Server license fees are not included in these calculations.
 - Since the costs of individual resources are obtained from Flexera CCO, they will take into account any Flexera adjustment rules or cloud provider discounts present in the Flexera platform.
 - If the resource cannot be found in Flexera CCO, the `Estimated Monthly Savings` is 0.
 - The incident message detail includes the sum of each resource `Estimated Monthly Savings` as `Potential Monthly Savings`.

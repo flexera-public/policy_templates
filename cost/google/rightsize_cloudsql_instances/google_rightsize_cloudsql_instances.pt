@@ -898,6 +898,14 @@ datasource "ds_cloudsql_instance_types" do
   end
 end
 
+datasource "ds_cloudsql_pricing" do
+  request do
+    host "raw.githubusercontent.com"
+    path "/flexera-public/policy_templates/master/data/google/google_cloudsql_pricing.json"
+    header "User-Agent", "RS Policies"
+  end
+end
+
 datasource "ds_idle_cloudsql" do
   run_script $js_idle_cloudsql, $ds_cloudsql_instances_with_stats, $ds_cloudsql_costs_grouped, $ds_currency, $ds_applied_policy, $param_stats_idle_threshold_cpu_value, $param_stats_idle_threshold_mem_value, $param_stats_check_both, $param_stats_threshold, $param_stats_lookback, $param_min_savings, $param_incident_csv
 end
@@ -1173,11 +1181,11 @@ EOS
 end
 
 datasource "ds_underutil_cloudsql" do
-  run_script $js_underutil_cloudsql, $ds_idle_cloudsql, $ds_cloudsql_instances_with_stats, $ds_cloudsql_costs_grouped, $ds_cloudsql_instance_types, $ds_currency, $ds_applied_policy, $param_stats_idle_threshold_cpu_value, $param_stats_idle_threshold_mem_value, $param_stats_underutil_threshold_cpu_value, $param_stats_underutil_threshold_mem_value, $param_stats_check_both, $param_stats_threshold, $param_stats_lookback, $param_min_savings, $param_cross_family, $param_incident_csv
+  run_script $js_underutil_cloudsql, $ds_idle_cloudsql, $ds_cloudsql_instances_with_stats, $ds_cloudsql_costs_grouped, $ds_cloudsql_instance_types, $ds_cloudsql_pricing, $ds_currency, $ds_applied_policy, $param_stats_idle_threshold_cpu_value, $param_stats_idle_threshold_mem_value, $param_stats_underutil_threshold_cpu_value, $param_stats_underutil_threshold_mem_value, $param_stats_check_both, $param_stats_threshold, $param_stats_lookback, $param_min_savings, $param_cross_family, $param_incident_csv
 end
 
 script "js_underutil_cloudsql", type:"javascript" do
-  parameters "ds_idle_cloudsql", "ds_cloudsql_instances_with_stats", "ds_cloudsql_costs_grouped", "ds_cloudsql_instance_types", "ds_currency", "ds_applied_policy", "param_stats_idle_threshold_cpu_value", "param_stats_idle_threshold_mem_value", "param_stats_underutil_threshold_cpu_value", "param_stats_underutil_threshold_mem_value", "param_stats_check_both", "param_stats_threshold", "param_stats_lookback", "param_min_savings", "param_cross_family", "param_incident_csv"
+  parameters "ds_idle_cloudsql", "ds_cloudsql_instances_with_stats", "ds_cloudsql_costs_grouped", "ds_cloudsql_instance_types", "ds_cloudsql_pricing", "ds_currency", "ds_applied_policy", "param_stats_idle_threshold_cpu_value", "param_stats_idle_threshold_mem_value", "param_stats_underutil_threshold_cpu_value", "param_stats_underutil_threshold_mem_value", "param_stats_check_both", "param_stats_threshold", "param_stats_lookback", "param_min_savings", "param_cross_family", "param_incident_csv"
   result "result"
   code <<-'EOS'
   csv_message = param_incident_csv == "false" ? "" : "Incident table CSV file has been attached to emails for this incident."
@@ -1225,6 +1233,7 @@ script "js_underutil_cloudsql", type:"javascript" do
   })
 
   // Cloud SQL list prices in USD per hour for each machine series, per vCPU and per GB of memory.
+  // These are only used for tiers that are not in the Cloud SQL pricing data file, such as N4 custom tiers or newly released tiers.
   // Only the ratio between two prices matters, since savings are estimated from the percentage difference in list price.
   // The hyperdisk flag marks series that use Hyperdisk Balanced storage, which cannot be switched to or from in place.
   // The engines list is the set of database engines the series supports. A null value means all engines.
@@ -1235,20 +1244,67 @@ script "js_underutil_cloudsql", type:"javascript" do
     "db-perf-optimized-N": { cpu_price: 0.0537, mem_price: 0.0091, hyperdisk: false, engines: null },
     "db-perf-optimized-C4": { cpu_price: 0.054, mem_price: 0.009, hyperdisk: true, engines: null },
     "db-perf-optimized-C4D": { cpu_price: 0.0609, mem_price: 0.0102, hyperdisk: true, engines: null },
-    "db-c4a": { cpu_price: 0.0537, mem_price: 0.0091, hyperdisk: true, engines: ["MYSQL", "POSTGRES"] },
+    "db-c4a": { cpu_price: 0.054, mem_price: 0.009, hyperdisk: true, engines: ["MYSQL", "POSTGRES"] },
     "db-memory-optimized-N": { cpu_price: 0.0537, mem_price: 0.0161, hyperdisk: false, engines: ["SQLSERVER"] }
   }
+
+  var pricing_engine_names = { "MYSQL": "MySQL", "POSTGRES": "PostgreSQL", "SQLSERVER": "SQL Server" }
+  var general_purpose_rates_cache = {}
 
   function engine_supported(rates, engine) {
     return !rates['engines'] || _.contains(rates['engines'], engine)
   }
 
-  function tier_price(family, cores, memory) {
+  // Looks up the hourly list price of a tier for a database engine and availability type in the pricing data file
+  function file_price(name, engine, regional) {
+    var engine_prices = _.has(ds_cloudsql_pricing, name) ? ds_cloudsql_pricing[name][pricing_engine_names[engine]] : null
+    var price = engine_prices ? engine_prices[regional ? "Regional" : "Zonal"] : null
+
+    return price > 0 ? price : null
+  }
+
+  // The per-vCPU and per-GB rates of the general purpose Enterprise series are not in the pricing data file,
+  // but they can be calculated from two predefined tiers that have the same vCPUs and different amounts of memory.
+  function general_purpose_rates(engine) {
+    if (_.has(general_purpose_rates_cache, engine)) { return general_purpose_rates_cache[engine] }
+
+    var rates = null
+    var standard = types_by_name["db-n1-standard-2"]
+    var highmem = types_by_name["db-n1-highmem-2"]
+
+    if (standard && highmem) {
+      var standard_price = file_price("db-n1-standard-2", engine, false)
+      var highmem_price = file_price("db-n1-highmem-2", engine, false)
+      var cores = standard['specs']['guestCpus']
+      var mem_diff = highmem['specs']['memoryGb'] - standard['specs']['memoryGb']
+
+      if (standard_price && highmem_price && cores == highmem['specs']['guestCpus'] && mem_diff > 0) {
+        var mem_price = (highmem_price - standard_price) / mem_diff
+        var cpu_price = (standard_price - standard['specs']['memoryGb'] * mem_price) / cores
+
+        if (mem_price > 0 && cpu_price > 0) { rates = { cpu_price: cpu_price, mem_price: mem_price } }
+      }
+    }
+
+    general_purpose_rates_cache[engine] = rates
+    return rates
+  }
+
+  // Prices come from the pricing data file when the tier is in it. Otherwise, they are calculated from per-vCPU and per-GB rates.
+  // A tier that is in the file but has no price for the database engine is not supported for that engine, so it has no price.
+  // Calculated prices are doubled for regional (high availability) instances, matching the regional prices in the file.
+  function tier_price(name, family, cores, memory, engine, regional) {
     var rates = series_rates[family]
 
     if (!rates) { return null }
 
-    return cores * rates['cpu_price'] + memory * rates['mem_price']
+    if (_.has(ds_cloudsql_pricing, name)) { return file_price(name, engine, regional) }
+
+    var general_rates = family == "db-n1" || family == "db-custom" ? general_purpose_rates(engine) : null
+    var cpu_price = general_rates ? general_rates['cpu_price'] : rates['cpu_price']
+    var mem_price = general_rates ? general_rates['mem_price'] : rates['mem_price']
+
+    return (cores * cpu_price + memory * mem_price) * (regional ? 2 : 1)
   }
 
   // Limits for custom tiers, which are named db-custom-<vCPUs>-<MB> or db-custom-N4-<vCPUs>-<MB>
@@ -1303,7 +1359,7 @@ script "js_underutil_cloudsql", type:"javascript" do
 
   // Finds the cheapest custom tier that is smaller than the current tier and stays within the given lower bounds.
   // For a given number of vCPUs, price only increases with memory, so the first valid shape found is the cheapest.
-  function cheapest_custom_tier(family, current_cores, current_mem_mb, min_cores, min_mem_mb, can_shrink_cpu, can_shrink_mem) {
+  function cheapest_custom_tier(family, current_cores, current_mem_mb, min_cores, min_mem_mb, can_shrink_cpu, can_shrink_mem, engine, regional) {
     for (var cores = min_cores; cores <= current_cores; cores++) {
       var limits = custom_limits(family, cores)
 
@@ -1315,12 +1371,13 @@ script "js_underutil_cloudsql", type:"javascript" do
 
       if ((can_shrink_cpu && cores < current_cores) || (can_shrink_mem && mem_mb < current_mem_mb)) {
         var prefix = family == "db-custom-N4" ? "db-custom-N4-" : "db-custom-"
+        var name = prefix + cores + "-" + mem_mb
 
         return {
-          name: prefix + cores + "-" + mem_mb,
+          name: name,
           cores: cores,
           memory: mem_mb / 1024,
-          price: tier_price(family, cores, mem_mb / 1024)
+          price: tier_price(name, family, cores, mem_mb / 1024, engine, regional)
         }
       }
     }
@@ -1437,7 +1494,9 @@ script "js_underutil_cloudsql", type:"javascript" do
 
     var current_type = describe_tier(resourceType)
     var current_rates = current_type ? series_rates[current_type['family']] : null
-    var current_price = current_rates ? tier_price(current_type['family'], current_type['cores'], current_type['memory']) : null
+    var engine = String(instance['platform'] || "").split('_')[0]
+    var regional = instance['availabilityType'] == "REGIONAL"
+    var current_price = current_rates ? tier_price(resourceType, current_type['family'], current_type['cores'], current_type['memory'], engine, regional) : null
 
     if (current_type) { family = current_type['family'] }
 
@@ -1446,7 +1505,6 @@ script "js_underutil_cloudsql", type:"javascript" do
       var current_cores = current_type['cores']
       var current_mem = current_type['memory']
       var current_mem_mb = Math.round(current_mem * 1024)
-      var engine = String(instance['platform'] || "").split('_')[0]
       var optimal_cores = current_cores
       var optimal_mem = current_mem
       var temp_stat = null
@@ -1495,7 +1553,7 @@ script "js_underutil_cloudsql", type:"javascript" do
             name: type['name'],
             cores: specs['guestCpus'],
             memory: specs['memoryGb'],
-            price: tier_price(type['family'], specs['guestCpus'], specs['memoryGb'])
+            price: tier_price(type['name'], type['family'], specs['guestCpus'], specs['memoryGb'], engine, regional)
           })
         }
       })
@@ -1511,7 +1569,7 @@ script "js_underutil_cloudsql", type:"javascript" do
           custom_family, current_cores, current_mem_mb,
           checking_cpu ? optimal_cores : current_cores,
           checking_mem ? Math.ceil(optimal_mem * 1024) : current_mem_mb,
-          checking_cpu, checking_mem
+          checking_cpu, checking_mem, engine, regional
         )
 
         if (custom_tier) { possible_types.push(custom_tier) }

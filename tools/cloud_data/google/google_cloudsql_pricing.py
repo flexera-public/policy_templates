@@ -1,13 +1,16 @@
 #!/usr/bin/env python3
 """
 Retrieves Google Cloud SQL pricing from the Cloud Billing Catalog API and computes
-approximate per-hour list prices for each Cloud SQL tier in us-central1.
+approximate per-hour list prices for each Cloud SQL tier, using us-central1 prices.
 
 Cost formula: (vCPUs * vCPU_price) + (memory_GB * memory_price)
 Shared core tiers (db-f1-micro, db-g1-small) are priced using their fixed per-instance SKUs.
 
 Prices differ by database engine and availability type, so each tier has a price for every
-combination found in the catalog. Enterprise Plus tiers use the Enterprise Plus edition prices.
+combination found in the catalog. Enterprise Plus tiers use the Enterprise Plus edition prices
+of their machine series (N, C4, C4D, C4A, or memory optimized), which are priced separately.
+Every tier in the instance types file is priced, even if it is not offered in us-central1,
+because the prices are only meant to be compared with one another.
 
 Produces: data/google/google_cloudsql_pricing.json
 Usage: python3 google_cloudsql_pricing.py
@@ -28,12 +31,32 @@ OUTPUT_FILENAME = "data/google/google_cloudsql_pricing.json"
 SERVICE_NAME = "services/9662-B51E-5089"  # Cloud SQL service ID
 REGION = "us-central1"
 
-ENGINE_PATTERN = re.compile(r"Cloud SQL for (MySQL|PostgreSQL|SQL Server)", re.IGNORECASE)
-AVAILABILITY_PATTERN = re.compile(r"\b(Zonal|Regional)\b", re.IGNORECASE)
-COMPONENT_PATTERN = re.compile(r"-\s*(vCPU|RAM|memory)\b", re.IGNORECASE)
-SHARED_CORE_PATTERN = re.compile(r"-\s*(micro|small) instance\b", re.IGNORECASE)
+# Engine names are not written consistently in SKU descriptions ("Postgres", "My SQL", etc.)
+ENGINE_PATTERN = re.compile(r"^Cloud SQL for (My ?SQL|Postgres(?:QL)?|SQL Server)\b", re.IGNORECASE)
 
-ENGINE_NAMES = {"mysql": "MySQL", "postgresql": "PostgreSQL", "sql server": "SQL Server"}
+# Matches the part between the availability type and the vCPU or RAM component, which is empty
+# for general purpose SKUs and names the edition and machine series for the others, e.g.
+# "Cloud SQL for MySQL: Zonal - Enterprise Plus C4D vCPU in Iowa"
+COMPONENT_PATTERN = re.compile(
+    r"\b(?P<availability>Zonal|Regional)\s*-\s*(?P<label>.*?)\s*\b(?P<component>vCPU|RAM)\s+in\s+\S+\s*$",
+    re.IGNORECASE
+)
+SHARED_CORE_PATTERN = re.compile(
+    r"\b(?P<availability>Zonal|Regional)\s*-\s*(?P<component>micro|small) instance\b",
+    re.IGNORECASE
+)
+
+ENGINE_NAMES = {"mysql": "MySQL", "postgres": "PostgreSQL", "postgresql": "PostgreSQL", "sqlserver": "SQL Server"}
+
+# Machine series SKU label for each tier family. An empty series is the general purpose series.
+FAMILY_SERIES = {
+    "db-n1": "",
+    "db-perf-optimized-N": "N",
+    "db-perf-optimized-C4": "C4",
+    "db-perf-optimized-C4D": "C4D",
+    "db-c4a": "C4A",
+    "db-memory-optimized-N": "MoN",
+}
 
 # Shared core tiers and the shared core SKU that prices them
 SHARED_CORE_TIERS = {"db-f1-micro": "micro", "db-g1-small": "small"}
@@ -44,10 +67,29 @@ def money_to_float(money):
     return money.units + money.nanos / 1e9
 
 
+def parse_label(label):
+    """
+    Splits the label found between the availability type and the component of a SKU description
+    into an edition and a machine series. Returns None for labels that do not describe an
+    instance price, such as storage, extended support, or data cache SKUs.
+    """
+    label = re.sub(r"\bPerformance Optimized\b", "", label, flags=re.IGNORECASE).strip()
+
+    if not label:
+        return "ENTERPRISE", ""
+
+    match = re.match(r"^Enterprise( Plus)?(?:\s+(\S+))?$", label, re.IGNORECASE)
+
+    if not match:
+        return None
+
+    return ("ENTERPRISE_PLUS" if match.group(1) else "ENTERPRISE"), (match.group(2) or "")
+
+
 def get_prices(billing_client):
     """
     Retrieve list prices for the Cloud SQL SKUs in the configured region in a single pass.
-    Returns a dictionary keyed by (engine, availability, edition) containing the vCPU,
+    Returns a dictionary keyed by (engine, availability, edition, series) containing the vCPU,
     memory, micro, and small prices that were found for that combination.
     """
     prices = {}
@@ -62,28 +104,34 @@ def get_prices(billing_client):
 
         description = sku.description
         engine_match = ENGINE_PATTERN.search(description)
-        availability_match = AVAILABILITY_PATTERN.search(description)
 
-        if not engine_match or not availability_match:
+        if not engine_match:
             continue
 
-        component_match = COMPONENT_PATTERN.search(description)
         shared_match = SHARED_CORE_PATTERN.search(description)
+        component_match = COMPONENT_PATTERN.search(description)
 
-        if component_match:
-            component = "vcpu" if component_match.group(1).lower() == "vcpu" else "memory"
-        elif shared_match:
-            component = shared_match.group(1).lower()
+        if shared_match:
+            edition, series = "ENTERPRISE", ""
+            availability = shared_match.group("availability")
+            component = shared_match.group("component").lower()
+        elif component_match:
+            parsed = parse_label(component_match.group("label"))
+
+            if parsed is None:
+                continue
+
+            edition, series = parsed
+            availability = component_match.group("availability")
+            component = "vcpu" if component_match.group("component").lower() == "vcpu" else "memory"
         else:
             continue
 
-        edition = "ENTERPRISE_PLUS" if "enterprise plus" in description.lower() else "ENTERPRISE"
-        engine = ENGINE_NAMES[engine_match.group(1).lower()]
-        availability = availability_match.group(1).capitalize()
+        engine = ENGINE_NAMES[engine_match.group(1).lower().replace(" ", "")]
 
         # Use the last tier so that any free tier at the start of the rates is ignored
         rate = sku.pricing_info[0].pricing_expression.tiered_rates[-1]
-        key = (engine, availability, edition)
+        key = (engine, availability.capitalize(), edition, series)
 
         # Keep the first SKU found for each component
         prices.setdefault(key, {}).setdefault(component, money_to_float(rate.unit_price))
@@ -92,11 +140,9 @@ def get_prices(billing_client):
 
 
 def load_tiers():
-    """Load the Cloud SQL tiers available in the configured region."""
+    """Load the Cloud SQL tiers from the instance types file."""
     with open(INSTANCE_TYPES_FILENAME, "r", encoding="utf-8") as type_file:
-        tiers = json.load(type_file)
-
-    return [tier for tier in tiers if REGION in tier.get("regions", [])]
+        return json.load(type_file)
 
 
 def main():
@@ -112,22 +158,31 @@ def main():
     tiers = load_tiers()
 
     if not tiers:
-        raise RuntimeError(f"No Cloud SQL tiers found for {REGION} in {INSTANCE_TYPES_FILENAME}.")
+        raise RuntimeError(f"No Cloud SQL tiers found in {INSTANCE_TYPES_FILENAME}.")
 
     pricing_dict = {}
+    unpriced = []
 
     for tier in tiers:
         name = tier["name"]
         specs = tier["specs"]
         tier_prices = {}
 
-        for (engine, availability, edition), components in prices.items():
+        if name in SHARED_CORE_TIERS:
+            series = ""
+        elif tier.get("family") in FAMILY_SERIES:
+            series = FAMILY_SERIES[tier["family"]]
+        else:
+            unpriced.append(f"{name} (unknown family {tier.get('family')})")
+            continue
+
+        for (engine, availability, edition, price_series), components in prices.items():
             if name in SHARED_CORE_TIERS:
-                cost = components.get(SHARED_CORE_TIERS[name])
-                if edition != "ENTERPRISE":
+                if edition != "ENTERPRISE" or price_series != "":
                     continue
+                cost = components.get(SHARED_CORE_TIERS[name])
             else:
-                if edition != specs.get("edition"):
+                if edition != specs.get("edition") or price_series != series:
                     continue
                 if None in (specs.get("guestCpus"), specs.get("memoryGb")):
                     continue
@@ -145,6 +200,15 @@ def main():
 
         if tier_prices:
             pricing_dict[name] = tier_prices
+        else:
+            unpriced.append(name)
+
+    # Fail instead of silently leaving tiers without prices, e.g. if Google renames SKUs
+    if unpriced:
+        raise RuntimeError(
+            "No prices could be found for these tiers; the SKU descriptions or tier families "
+            "may have changed: " + ", ".join(unpriced)
+        )
 
     if not pricing_dict:
         raise RuntimeError("No tier prices could be computed.")
