@@ -155,6 +155,28 @@ The following files are produced by scripts in [`tools/cloud_data/google/`](http
 }
 ```
 
+### google_cloudsql_pricing.json
+
+**Script:** [`tools/cloud_data/google/google_cloudsql_pricing.py`](https://github.com/flexera-public/policy_templates/blob/master/tools/cloud_data/google/google_cloudsql_pricing.py)
+
+**Workflow:** [`generate-gcp-cloudsql-pricing-json.yaml`](https://github.com/flexera-public/policy_templates/blob/master/.github/workflows/generate-gcp-cloudsql-pricing-json.yaml) (runs weekly)
+
+**Description:** Estimated on-demand hourly list prices in USD for Cloud SQL tiers in the `us-central1` region, by database engine and availability type. Prices are calculated as `vCPUs x vCPU_price + memory_GB x memory_price` using the Cloud Billing Catalog API; shared core tiers use their fixed per-instance SKU prices. Enterprise Plus tiers use Enterprise Plus edition prices. Tier specs are read from `google_cloudsql_instance_types.json`.
+
+**Note:** Requires Google Application Default Credentials with `cloudbilling.services.get` permission to run.
+
+**Structure:** Object keyed by tier name → database engine (`MySQL`, `PostgreSQL`, `SQL Server`) → availability type (`Zonal`, `Regional`) → estimated hourly price in USD (number).
+
+**Example:**
+
+```json
+{
+  "db-custom-2-7680": {
+    "MySQL": { "Zonal": 0.1, "Regional": 0.2 }
+  }
+}
+```
+
 ## Manually Maintained Files
 
 ### google_extended_support_dates.json
