@@ -10,7 +10,7 @@ default_frequency "weekly"
 info(
   version: "0.5.0",
   provider: "Google",
-  service: "Compute",
+  service: "SQL",
   policy_set: "Rightsize Database Instances",
   recommendation_type: "Usage Reduction",
   hide_skip_approvals: "true"
@@ -2222,6 +2222,42 @@ define resize_instance($instance) return $response do
   else
     task_label("Patch Google Cloud SQL instance successful: " + $instance["resourceName"])
   end
+
+  sleep(5)
+  call get_instance_state($instance) retrieve $state_response, $current_state, $current_tier
+  sleep(5)
+
+  sub timeout: 20m, on_timeout: handle_timeout() do
+    while $current_tier != $instance['newResourceType'] || $current_state != "RUNNABLE" do
+      call get_instance_state($instance) retrieve $state_response, $current_state, $current_tier
+      sleep(10)
+    end
+  end
+
+  task_label("Validated Google Cloud SQL instance resized successfully: " + $instance["resourceName"])
+end
+
+define get_instance_state($instance) return $response, $current_state, $current_tier do
+  task_label("GET " + $instance['selfLink'])
+
+  $response = http_get(
+    url: $instance['selfLink'],
+    auth: $$auth_google,
+    headers: {
+      "cache-control": "no-cache",
+      "Content-Type": "application/json"
+    }
+  )
+
+  $$all_responses << to_json({"req": "GET " + $instance['selfLink'], "resp": $response})
+
+  if $response["code"] != 200
+    raise "Unexpected response getting Google Cloud SQL instance: "+ $instance["resourceName"] + " " + to_json($response)
+  end
+
+  $current_state = $response["body"]["state"]
+  $current_tier = $response["body"]["settings"]["tier"]
+  task_label("Google Cloud SQL instance " + $instance["resourceName"] + " state: " + $current_state + ", tier: " + $current_tier)
 end
 
 define stop_instance($instance) return $response do
@@ -2240,7 +2276,7 @@ define stop_instance($instance) return $response do
   )
 
   task_label("Patch Google Cloud SQL instance response: " + $instance["resourceName"] + " " + to_json($response))
-  $$all_responses << to_json({"req": "POST " + $instance['selfLink'], "resp": $response})
+  $$all_responses << to_json({"req": "PATCH " + $instance['selfLink'], "resp": $response})
 
   if $response["code"] != 204 && $response["code"] != 202 && $response["code"] != 200
     raise "Unexpected response patching Google Cloud SQL instance: "+ $instance["resourceName"] + " " + to_json($response)
@@ -2269,6 +2305,13 @@ define delete_instance($instance) return $response do
   else
     task_label("Delete Google Cloud SQL instance successful: " + $instance["resourceName"])
   end
+end
+
+define handle_timeout() do
+  $err = "Timeout reached waiting for Google Cloud SQL instance to finish updating."
+  task_label($err)
+  raise $err
+  $_timeout_behavior = "skip"
 end
 
 define handle_error() do

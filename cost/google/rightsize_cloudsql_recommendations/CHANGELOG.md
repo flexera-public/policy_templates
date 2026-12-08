@@ -1,5 +1,12 @@
 # Changelog
 
+## v0.6.4
+
+- Fixed an issue where the policy template failed with an error and produced no incidents whenever Google returned Cloud SQL recommendations. Recommendations are now correctly matched to their Cloud SQL instances.
+- Fixed the current and recommended instance sizes not being populated for underutilized Cloud SQL instances.
+- Fixed the "Downsize Underutilized Cloud SQL Instances" action, which previously could not resize Cloud SQL instances. It now changes the instance tier and waits for the resize to complete.
+- Corrected the service listed for this policy template to SQL.
+
 ## v0.6.3
 
 - Fixed HTTP request headers to use properly-cased "Content-Type" instead of "content-type" so the policy engine correctly overrides its default content type.

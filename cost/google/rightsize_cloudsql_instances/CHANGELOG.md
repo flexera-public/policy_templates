@@ -7,7 +7,8 @@
 - Recommendations now stay in the instance's edition and region, never increase vCPUs or memory, and no longer include shared-core machine types.
 - Cross-family recommendations are limited to machine types with compatible storage and database engine support.
 - Savings estimates now use Cloud SQL list prices that account for database engine and zonal or regional availability.
-- Fixed the "Downsize Underutilized Cloud SQL Instances" action so it resizes the instance correctly.
+- Fixed the "Downsize Underutilized Cloud SQL Instances" action so it resizes the instance correctly and waits for the resize to complete.
+- Corrected the service listed for this policy template to SQL.
 - Fixed the policy sometimes recommending the wrong machine type, or using another instance's utilization data when an instance had none.
 
 ## v0.4.3

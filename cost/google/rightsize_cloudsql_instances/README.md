@@ -86,6 +86,7 @@ This Policy Template uses [Credentials](https://docs.flexera.com/flexera-one/aut
   - `resourcemanager.projects.search`
   - `monitoring.timeSeries.list`
   - `cloudsql.instances.list`
+  - `cloudsql.instances.get`*
   - `cloudsql.instances.update`*
   - `cloudsql.instances.delete`*
 
