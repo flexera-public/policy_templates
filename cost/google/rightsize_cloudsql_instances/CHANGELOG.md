@@ -10,6 +10,7 @@
 - Fixed the "Downsize Underutilized Cloud SQL Instances" action so it resizes the instance correctly and waits for the resize to complete.
 - Corrected the service listed for this policy template to SQL.
 - Fixed the policy sometimes recommending the wrong machine type, or using another instance's utilization data when an instance had none.
+- CPU and memory utilization values in incidents are now rounded to 2 decimal places.
 
 ## v0.4.3
 
