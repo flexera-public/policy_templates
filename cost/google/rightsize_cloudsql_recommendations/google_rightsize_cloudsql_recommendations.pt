@@ -8,9 +8,9 @@ category "Cost"
 severity "low"
 default_frequency "weekly"
 info(
-  version: "0.6.3",
+  version: "0.6.4",
   provider: "Google",
-  service: "Compute",
+  service: "SQL",
   policy_set: "Rightsize Database Instances",
   recommendation_type: "Usage Reduction",
   hide_skip_approvals: "true"
@@ -569,8 +569,9 @@ datasource "ds_idle_recommendations" do
       field "region", val(iter_item, "region")
       field "id", jmes_path(col_item, "name")
       field "description", jmes_path(col_item, "description")
-      field "resourceLink", jmes_path(col_item, "content.overview.resource")
-      field "resourceName", jmes_path(col_item, "content.overview.resourceName")
+      field "resourceLink", jmes_path(col_item, "content.operationGroups[0].operations[0].resource")
+      field "targetResource", jmes_path(col_item, "targetResources[0]")
+      field "instanceName", jmes_path(col_item, "content.overview.instanceName")
       field "recommendedMachineType", jmes_path(col_item, "content.overview.recommendedMachineType")
       field "currentMachineType", jmes_path(col_item, "content.overview.currentMachineType")
       field "primaryImpact", jmes_path(col_item, "primaryImpact")
@@ -597,8 +598,9 @@ datasource "ds_underutil_recommendations" do
       field "region", val(iter_item, "region")
       field "id", jmes_path(col_item, "name")
       field "description", jmes_path(col_item, "description")
-      field "resourceLink", jmes_path(col_item, "content.overview.resource")
-      field "resourceName", jmes_path(col_item, "content.overview.resourceName")
+      field "resourceLink", jmes_path(col_item, "content.operationGroups[0].operations[0].resource")
+      field "targetResource", jmes_path(col_item, "targetResources[0]")
+      field "instanceName", jmes_path(col_item, "content.overview.instanceName")
       field "recommendedMachineType", jmes_path(col_item, "content.overview.recommendedMachineType")
       field "currentMachineType", jmes_path(col_item, "content.overview.currentMachineType")
       field "primaryImpact", jmes_path(col_item, "primaryImpact")
@@ -723,9 +725,29 @@ script "js_sorted_recommendations", type:"javascript" do
   instance_object = {}
 
   _.each(ds_cloudsql_instances_region_filtered, function(instance) {
-    selfLink = instance['selfLink'].replace("https://www.googleapis.com/compute/v1/", "")
-    instance_object[selfLink] = instance
+    instance_object[instance['projectId'] + "/" + instance['resourceID']] = instance
   })
+
+  // Recommendations do not always include the instance name in the same place, so check each known location
+  get_instance_key = function(recommendation) {
+    name = recommendation['instanceName']
+
+    if (typeof(name) != 'string' || name == "") {
+      name = null
+      links = [recommendation['resourceLink'], recommendation['targetResource']]
+
+      _.each(links, function(link) {
+        if (name == null && typeof(link) == 'string') {
+          match = /\/instances\/([^\/]+)$/.exec(link)
+          if (match != null) { name = match[1] }
+        }
+      })
+    }
+
+    if (name == null) { return null }
+
+    return recommendation['projectId'] + "/" + name
+  }
 
   idle_result = []
   underutil_result = []
@@ -735,10 +757,10 @@ script "js_sorted_recommendations", type:"javascript" do
 
   if (param_idle_or_underutilized != "Underutilized") {
     _.each(ds_idle_recommendations, function(recommendation) {
-      resource_link = recommendation['resourceLink'].replace("//compute.googleapis.com/", "")
+      instance_key = get_instance_key(recommendation)
 
       instance = null
-      if (typeof(instance_object[resource_link]) == 'object') { instance = instance_object[resource_link] }
+      if (instance_key != null && typeof(instance_object[instance_key]) == 'object') { instance = instance_object[instance_key] }
 
       if (instance != null) {
         costNanos = recommendation['costNanos']
@@ -769,12 +791,8 @@ script "js_sorted_recommendations", type:"javascript" do
             })
           }
 
-          resourceType = null
-
-          // REPLACE WITH CORRECT THING FOR CLOUDSQL
-          if (typeof(instance['machineType']) == 'string') {
-            resourceType = instance['machineType'].split('/')[10]
-          }
+          primaryImpactCategory = null
+          if (recommendation['primaryImpact'] != null) { primaryImpactCategory = recommendation['primaryImpact']['category'] }
 
           idle_result.push({
             accountID: instance['projectId'],
@@ -798,7 +816,7 @@ script "js_sorted_recommendations", type:"javascript" do
             timeCreated: new Date(instance['createTime']).toISOString(),
             priority: recommendation['priority'],
             primaryImpact: recommendation['primaryImpact'],
-            primaryImpactCategory: recommendation['primaryImpact']['category'],
+            primaryImpactCategory: primaryImpactCategory,
             recommendationDetails: recommendation['description'],
             recommenderSubtype: recommendation['recommenderSubtype'],
             state: recommendation['state'],
@@ -819,10 +837,10 @@ script "js_sorted_recommendations", type:"javascript" do
     idle_resources = _.pluck(idle_result, "resourceID")
 
     _.each(ds_underutil_recommendations, function(recommendation) {
-      resource_link = recommendation['resourceLink'].replace("//compute.googleapis.com/", "")
+      instance_key = get_instance_key(recommendation)
 
       instance = null
-      if (typeof(instance_object[resource_link]) == 'object') { instance = instance_object[resource_link] }
+      if (instance_key != null && typeof(instance_object[instance_key]) == 'object') { instance = instance_object[instance_key] }
 
       if (instance != null) {
         costNanos = recommendation['costNanos']
@@ -853,17 +871,19 @@ script "js_sorted_recommendations", type:"javascript" do
             })
           }
 
-          // REPLACE WITH CORRECT THING FOR CLOUDSQL
-          resourceType = null
+          resourceType = instance['resourceType']
           newResourceType = null
 
-          if (typeof(recommendation['currentMachineType']) == 'object') {
-            resourceType = recommendation['currentMachineType']['name']
+          if (typeof(recommendation['currentMachineType']) == 'string') {
+            resourceType = recommendation['currentMachineType']
           }
 
-          if (typeof(recommendation['recommendedMachineType']) == 'object') {
-            newResourceType = recommendation['recommendedMachineType']['name']
+          if (typeof(recommendation['recommendedMachineType']) == 'string') {
+            newResourceType = recommendation['recommendedMachineType']
           }
+
+          primaryImpactCategory = null
+          if (recommendation['primaryImpact'] != null) { primaryImpactCategory = recommendation['primaryImpact']['category'] }
 
           underutil_result.push({
             accountID: instance['projectId'],
@@ -885,7 +905,7 @@ script "js_sorted_recommendations", type:"javascript" do
             timeCreated: new Date(instance['createTime']).toISOString(),
             priority: recommendation['priority'],
             primaryImpact: recommendation['primaryImpact'],
-            primaryImpactCategory: recommendation['primaryImpact']['category'],
+            primaryImpactCategory: primaryImpactCategory,
             recommendationDetails: recommendation['description'],
             recommenderSubtype: recommendation['recommenderSubtype'],
             state: recommendation['state'],
@@ -1437,13 +1457,12 @@ define delete_instances($data) return $all_responses do
 end
 
 define resize_instance($instance) return $response do
-  # Update with appropriate code for a Cloud SQL Instance
-  task_label("POST " + $instance['selfLink'] + '/setMachineType')
+  task_label("PATCH " + $instance['selfLink'])
 
-  $body = '{ machineType: "zones/' + $instance['zone'] + '/machineTypes/' + $instance['newResourceType'] + '" }'
+  $body = '{ "settings": { "tier": "' + $instance['newResourceType'] + '" } }'
 
-  $response = http_post(
-    url: $instance['selfLink'] + '/setMachineType',
+  $response = http_patch(
+    url: $instance['selfLink'],
     auth: $$auth_google,
     headers: {
       "cache-control": "no-cache",
@@ -1452,23 +1471,50 @@ define resize_instance($instance) return $response do
     body: $body
   )
 
-  task_label("Post Google Cloud SQL instance response: " + $instance["resourceName"] + " " + to_json($response))
-  $$all_responses << to_json({"req": "POST " + $instance['selfLink'] + '/setMachineType', "resp": $response})
+  task_label("Patch Google Cloud SQL instance response: " + $instance["resourceName"] + " " + to_json($response))
+  $$all_responses << to_json({"req": "PATCH " + $instance['selfLink'], "resp": $response})
 
   if $response["code"] != 204 && $response["code"] != 202 && $response["code"] != 200
-    raise "Unexpected response posting Google Cloud SQL instance: "+ $instance["resourceName"] + " " + to_json($response)
+    raise "Unexpected response resizing Google Cloud SQL instance: "+ $instance["resourceName"] + " " + to_json($response)
   else
-    task_label("Post Google Cloud SQL instance successful: " + $instance["resourceName"])
+    task_label("Resize Google Cloud SQL instance request successful: " + $instance["resourceName"])
   end
 
   sleep(5)
-  call get_instance_state($instance) retrieve $state_response, $current_state
+  call get_instance_state($instance) retrieve $state_response, $current_state, $current_tier
   sleep(5)
 
-  while $current_state != "STOPPED" && $current_state != "TERMINATED" do
-    call get_instance_state($instance) retrieve $state_response, $current_state
-    sleep(5)
+  sub timeout: 20m, on_timeout: handle_timeout() do
+    while $current_tier != $instance['newResourceType'] || $current_state != "RUNNABLE" do
+      call get_instance_state($instance) retrieve $state_response, $current_state, $current_tier
+      sleep(10)
+    end
   end
+
+  task_label("Validated Google Cloud SQL instance resized successfully: " + $instance["resourceName"])
+end
+
+define get_instance_state($instance) return $response, $current_state, $current_tier do
+  task_label("GET " + $instance['selfLink'])
+
+  $response = http_get(
+    url: $instance['selfLink'],
+    auth: $$auth_google,
+    headers: {
+      "cache-control": "no-cache",
+      "Content-Type": "application/json"
+    }
+  )
+
+  $$all_responses << to_json({"req": "GET " + $instance['selfLink'], "resp": $response})
+
+  if $response["code"] != 200
+    raise "Unexpected response getting Google Cloud SQL instance: "+ $instance["resourceName"] + " " + to_json($response)
+  end
+
+  $current_state = $response["body"]["state"]
+  $current_tier = $response["body"]["settings"]["tier"]
+  task_label("Google Cloud SQL instance " + $instance["resourceName"] + " state: " + $current_state + ", tier: " + $current_tier)
 end
 
 define stop_instance($instance) return $response do
@@ -1487,7 +1533,7 @@ define stop_instance($instance) return $response do
   )
 
   task_label("Patch Google Cloud SQL instance response: " + $instance["resourceName"] + " " + to_json($response))
-  $$all_responses << to_json({"req": "POST " + $instance['selfLink'], "resp": $response})
+  $$all_responses << to_json({"req": "PATCH " + $instance['selfLink'], "resp": $response})
 
   if $response["code"] != 204 && $response["code"] != 202 && $response["code"] != 200
     raise "Unexpected response patching Google Cloud SQL instance: "+ $instance["resourceName"] + " " + to_json($response)
@@ -1516,6 +1562,13 @@ define delete_instance($instance) return $response do
   else
     task_label("Delete Google Cloud SQL instance successful: " + $instance["resourceName"])
   end
+end
+
+define handle_timeout() do
+  $err = "Timeout reached waiting for Google Cloud SQL instance to finish updating."
+  task_label($err)
+  raise $err
+  $_timeout_behavior = "skip"
 end
 
 define handle_error() do

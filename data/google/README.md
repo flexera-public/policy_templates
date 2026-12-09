@@ -12,21 +12,21 @@ The following files are produced by scripts in [`tools/cloud_data/google/`](http
 
 **Workflow:** [`.github/workflows/generate-gcp-cloudsql-instance-types-json.yaml`](https://github.com/flexera-public/policy_templates/blob/master/.github/workflows/generate-gcp-cloudsql-instance-types-json.yaml)
 
-**Description:** A JSON array of all Google Cloud SQL machine types (tiers), in the same format as `google_compute_instance_types.json`. Data is fetched from the Cloud SQL Admin API `tiers.list` method. Cloud SQL tiers such as `db-custom-4-15360` and `db-perf-optimized-N-16` do not exist in `google_compute_instance_types.json`, so use this file in policy templates that need specifications for Cloud SQL tiers.
+**Description:** A JSON array of all Google Cloud SQL machine types (tiers), in the same format as `google_compute_instance_types.json`. Data is fetched from the Cloud SQL Admin API `tiers.list` method. Cloud SQL tiers such as `db-perf-optimized-N-16` do not exist in `google_compute_instance_types.json`, so use this file in policy templates that need specifications for Cloud SQL tiers. Used by the [Google Rightsize Cloud SQL Instances](https://github.com/flexera-public/policy_templates/tree/master/cost/google/rightsize_cloudsql_instances) policy template to find downsize candidates for underutilized Cloud SQL instances.
 
-**Note:** Requires Google Application Default Credentials with permission to list Cloud SQL tiers, and the Cloud SQL Admin API (`sqladmin.googleapis.com`) must be enabled in the project the credentials belong to. The API does not report vCPU counts or editions, so the script derives them from the tier name. Tiers with an unrecognized name are still included, with `null` for the values that could not be derived.
+**Note:** Requires Google Application Default Credentials with permission to list Cloud SQL tiers, and the Cloud SQL Admin API (`sqladmin.googleapis.com`) must be enabled in the project the credentials belong to. The API does not report vCPU counts or editions, so the script derives them from the tier name; the naming schemes it recognizes are documented in the script. The API does not return custom tiers (`db-custom-<vCPUs>-<memory MB>`), so they are not in this file. Tiers with an unrecognized name are included with an `edition` of `null` if the name ends with a vCPU count, and are skipped otherwise. The script prints a warning for each of these tiers so that support for them can be added.
 
 **Structure:** Array of objects, one per Cloud SQL tier, sorted by family, vCPU count, and memory.
 
 | Field | Type | Description |
 | --- | --- | --- |
 | `name` | string | Full tier name, e.g. `"db-perf-optimized-N-16"` |
-| `family` | string | Machine series of the tier: `"db-custom"`, `"db-n1"`, `"db-f1"`, `"db-g1"`, or `"db-perf-optimized-N"`. Every tier name starts with `db-`, so unlike Compute Engine this is not the first token of the name |
-| `variant` | string or null | Portion of the name after the family, e.g. `"16"`, `"2-8192"`, or `"standard-4"` |
-| `description` | string or null | Human-readable description including vCPU and RAM specs; `null` if the vCPU count is unknown |
+| `family` | string | Machine series of the tier, e.g. `"db-n1"`, `"db-c4a"`, `"db-perf-optimized-N"`, or `"db-perf-optimized-C4"`. Every tier name starts with `db-`, so unlike Compute Engine this is not the first token of the name |
+| `variant` | string | Portion of the name after the family, e.g. `"16"` or `"standard-4"` |
+| `description` | string | Human-readable description including vCPU and RAM specs |
 | `superseded` | null | Always `null`; present so that the format matches `google_compute_instance_types.json` |
 | `regions` | array | List of regions where this tier is available. Cloud SQL tiers are regional, so this replaces the `zones` field |
-| `specs` | object | `guestCpus`, `memoryMb`, `memoryGb`, `maximumPersistentDisksSizeGb`, `isSharedCpu`, and `edition` (`"ENTERPRISE"` or `"ENTERPRISE_PLUS"`, the same values as the `edition` setting of a Cloud SQL instance) |
+| `specs` | object | `guestCpus`, `memoryMb`, `memoryGb`, `maximumPersistentDisksSizeGb`, `isSharedCpu`, and `edition` (`"ENTERPRISE"` or `"ENTERPRISE_PLUS"`, the same values as the `edition` setting of a Cloud SQL instance, or `null` if the edition is unknown) |
 
 **Example:**
 
@@ -161,7 +161,7 @@ The following files are produced by scripts in [`tools/cloud_data/google/`](http
 
 **Workflow:** [`generate-gcp-cloudsql-pricing-json.yaml`](https://github.com/flexera-public/policy_templates/blob/master/.github/workflows/generate-gcp-cloudsql-pricing-json.yaml) (runs weekly)
 
-**Description:** Estimated on-demand hourly list prices in USD for Cloud SQL tiers in the `us-central1` region, by database engine and availability type. Prices are calculated as `vCPUs x vCPU_price + memory_GB x memory_price` using the Cloud Billing Catalog API; shared core tiers use their fixed per-instance SKU prices. Enterprise Plus tiers use Enterprise Plus edition prices. Tier specs are read from `google_cloudsql_instance_types.json`.
+**Description:** Estimated on-demand hourly list prices in USD for Cloud SQL tiers, by database engine and availability type, using `us-central1` prices. Prices are calculated as `vCPUs x vCPU_price + memory_GB x memory_price` using the Cloud Billing Catalog API; shared core tiers use their fixed per-instance SKU prices. Enterprise Plus tiers use the Enterprise Plus prices of their machine series (N, C4, C4D, C4A, or memory optimized), which are priced separately. Every tier in `google_cloudsql_instance_types.json` is priced, even if it is not offered in `us-central1`, since the prices are meant to be compared with one another. The script fails if any tier cannot be priced. Tier specs are read from `google_cloudsql_instance_types.json`. Used by the [Google Rightsize Cloud SQL Instances](https://github.com/flexera-public/policy_templates/tree/master/cost/google/rightsize_cloudsql_instances) policy template to estimate savings.
 
 **Note:** Requires Google Application Default Credentials with `cloudbilling.services.get` permission to run.
 

@@ -13,6 +13,12 @@ NOTE: Estimated savings will only appear if you are using [Google Detailed Billi
   - The recommendation provided for Idle Instances is a stop action. These instances can be stopped or deleted in an automated manner or after approval.
 - The policy identifies all instances that have CPU and/or memory utilization below the user-specified underutilized thresholds and provides the relevant recommendation.
   - The recommendation provided for Underutilized Instances is a downsize action. These instances can be downsized in an automated manner or after approval.
+  - The policy calculates the size at which the projected utilization would exceed the user-specified underutilized thresholds, and recommends the cheapest machine type that is smaller than the current machine type but not smaller than that calculated size.
+  - Machine type specifications and regional availability come from the [Google Cloud SQL Instance Types](https://github.com/flexera-public/policy_templates/blob/master/data/google/google_cloudsql_instance_types.json) data file, which is regenerated weekly from the Google Cloud SQL API.
+  - Custom machine types (`db-custom-*`) are not included in that data file, so the policy calculates the smallest custom machine type that meets the criteria. Custom machine types are only recommended for MySQL and PostgreSQL instances.
+  - Recommended machine types are always in the same edition as the instance (Enterprise or Enterprise Plus), are available in the region of the instance, and never have more vCPUs or memory than the current machine type.
+  - Shared-core machine types (such as `db-f1-micro` and `db-g1-small`) are never recommended, and instances that use them are not recommended for downsizing.
+  - Changing the machine type of a Cloud SQL instance can cause the instance to go offline for several minutes, so downsizing should be scheduled for a time when the application can tolerate an outage.
 
 ### Policy Savings Details
 
@@ -21,6 +27,10 @@ The policy includes the estimated monthly savings. The estimated monthly savings
 - The `Estimated Monthly Savings` is calculated by multiplying the amortized cost of the resource for 1 day, as found within Flexera CCO, by 30.44, which is the average number of days in a month.
   - For idle resources, the savings is the full cost of the resource.
   - For underutilized resources, the savings is the difference of the current cost of the resource and the estimated cost of the recommended resource type.
+    - The estimated cost of the recommended resource type is the current cost of the resource multiplied by the ratio of the list price of the recommended machine type to the list price of the current machine type.
+    - Machine type list prices come from the [Google Cloud SQL Pricing](https://github.com/flexera-public/policy_templates/blob/master/data/google/google_cloudsql_pricing.json) data file, which is regenerated weekly. The prices are specific to the database engine and to whether the instance is zonal or regional (high availability). Prices for custom machine types are calculated from the per-vCPU and per-GB rates implied by that file.
+    - Machine types that are not in the pricing data file, such as N4 custom machine types or newly released machine types, use built-in hourly prices per vCPU and per GB of memory for each machine series.
+    - SQL Server license fees are not included in these calculations.
 - Since the costs of individual resources are obtained from Flexera CCO, they will take into account any Flexera adjustment rules or cloud provider discounts present in the Flexera platform.
 - If the resource cannot be found in Flexera CCO, the `Estimated Monthly Savings` is 0.
 - The incident message detail includes the sum of each resource `Estimated Monthly Savings` as `Potential Monthly Savings`.
@@ -32,7 +42,7 @@ This policy has the following input parameters required when launching the polic
 
 - *Email Addresses* - Email addresses of the recipients you wish to notify.
 - *Minimum Savings Threshold* - Minimum potential savings required to generate a recommendation.
-- *Enable Cross-Family Recommendations* - Whether to recommend downsizing instances to machine types outside of their current machine type family.
+- *Enable Cross-Family Recommendations* - Whether to recommend downsizing instances to machine types outside of their current machine type family. Cross-family recommendations are only made for machine types that are in the same edition, use the same type of storage (Persistent Disk or Hyperdisk Balanced), and support the database engine of the instance.
 - *Allow/Deny Projects* - Whether to treat Allow/Deny Projects List parameter as allow or deny list. Has no effect if Allow/Deny Projects List is left empty.
 - *Allow/Deny Projects List* - Filter results by project ID/name, either only allowing this list or denying it depending on how the above parameter is set. Leave blank to consider all projects
 - *Ignore System Projects* - Whether or not to automatically ignore system projects e.g. projects whose id begins with `sys-`
@@ -76,6 +86,7 @@ This Policy Template uses [Credentials](https://docs.flexera.com/flexera-one/aut
   - `resourcemanager.projects.search`
   - `monitoring.timeSeries.list`
   - `cloudsql.instances.list`
+  - `cloudsql.instances.get`*
   - `cloudsql.instances.update`*
   - `cloudsql.instances.delete`*
 

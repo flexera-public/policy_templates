@@ -66,6 +66,7 @@ This Policy Template uses [Credentials](https://docs.flexera.com/flexera-one/aut
   - `recommender.cloudsqlOverprovisionedInstanceRecommendations.list`
   - `resourcemanager.projects.search`
   - `cloudsql.instances.list`
+  - `cloudsql.instances.get`*
   - `cloudsql.instances.update`*
   - `cloudsql.instances.delete`*
 

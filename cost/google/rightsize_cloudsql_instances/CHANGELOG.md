@@ -1,5 +1,17 @@
 # Changelog
 
+## v0.5.0
+
+- Fixed underutilized Cloud SQL instances using `db-*` machine types (e.g. `db-perf-optimized-N-16`, `db-custom-2-8192`) never receiving downsize recommendations.
+- Added recommendations for custom machine types (`db-custom-*`) for MySQL and PostgreSQL.
+- Recommendations now stay in the instance's edition and region, never increase vCPUs or memory, and no longer include shared-core machine types.
+- Cross-family recommendations are limited to machine types with compatible storage and database engine support.
+- Savings estimates now use Cloud SQL list prices that account for database engine and zonal or regional availability.
+- Fixed the "Downsize Underutilized Cloud SQL Instances" action so it resizes the instance correctly and waits for the resize to complete.
+- Corrected the service listed for this policy template to SQL.
+- Fixed the policy sometimes recommending the wrong machine type, or using another instance's utilization data when an instance had none.
+- CPU and memory utilization values in incidents are now rounded to 2 decimal places.
+
 ## v0.4.3
 
 - Fixed HTTP request headers to use properly-cased "Content-Type" instead of "content-type" so the policy engine correctly overrides its default content type.
