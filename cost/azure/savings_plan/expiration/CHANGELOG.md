@@ -1,5 +1,10 @@
 # Changelog
 
+## v0.4.0
+
+- Added a `Savings Plan Retrieval Method` parameter to support Savings Plan retrieval using resource-level RBAC permissions.
+- Preserved the existing billing-account retrieval method as the default for backward compatibility.
+
 ## v0.3.1
 
 - Fixed an issue where Savings Plan orders were not retrieved due to billing profile ID mismatches.

@@ -6,7 +6,9 @@ This Policy Template obtains a list of all Savings Plans in the Azure estate and
 
 ## How It Works
 
-- The policy leverages the Azure Resource Manager API to obtain a list of Savings Plans from the `/providers/Microsoft.BillingAccounts/savingsPlanOrders/savingsPlans` API endpoint.
+- The policy supports two methods for retrieving Azure Savings Plans:
+  - Billing Account (default): Retrieves Savings Plans through Azure billing accounts and billing profiles, where applicable.
+  - Resource RBAC: Retrieves only Savings Plans that the configured Azure credential has permission to access.
 - The policy then compares the `properties.expiryDateTime` field of each Savings Plan to today's date to determine how many days from expiration each Savings Plan is.
 - The policy uses the `properties.renew` field of each Savings Plan to determine whether it is set to renew automatically.
 - Savings Plans that have already expired, or that are set to renew automatically, are optionally excluded from the results based on user-specified parameters.
@@ -35,11 +37,20 @@ This Policy Template uses [Credentials](https://docs.flexera.com/flexera-one/aut
 For administrators [creating and managing credentials](https://docs.flexera.com/flexera-one/automation/automation-administration/managing-credentials-for-policy-access-to-external-systems/) to use with this policy, the following information is needed:
 
 - [**Azure Resource Manager Credential**](https://docs.flexera.com/flexera-one/automation/automation-administration/managing-credentials-for-policy-access-to-external-systems/provider-specific-credentials#azure-resource-manager) (*provider=azure_rm*) which has the following permissions:
-  - `Microsoft.Billing/billingAccounts/read`
-  - `Microsoft.Billing/billingAccounts/billingProfiles/read`
-  - `Microsoft.BillingBenefits/savingsPlanOrders/read`
-  - `Microsoft.BillingBenefits/savingsPlanOrders/savingsPlans/read`
+  - Billing Account (Default):
+    - `Microsoft.Billing/billingAccounts/read`
+    - `Microsoft.Billing/billingAccounts/billingProfiles/read`
+    - `Microsoft.BillingBenefits/savingsPlanOrders/read`
+    - `Microsoft.BillingBenefits/savingsPlanOrders/savingsPlans/read`
+  - Resource RBAC:
+    - Savings Plan Reader access to the individual Savings Plans that the policy needs to monitor.
+    - The configured credential must have access to each Savings Plan that should be included in the report.
 
+  See [**Microsoft's Savings Plan RBAC documentation**](https://learn.microsoft.com/en-us/azure/cost-management-billing/savings-plan/permission-view-manage#savings-plan-rbac-roles) for details.
+
+  **Note**: When using Resource RBAC, the policy retrieves only Savings Plans accessible to the configured Azure credential. Newly purchased Savings Plans may require additional role assignments.
+
+Note: When using Resource RBAC, the policy retrieves only Savings Plans accessible to the configured Azure credential. Savings Plans without the required permissions may not appear in the results. Newly purchased Savings Plans may require additional role assignments.
 - [**Flexera Credential**](https://docs.flexera.com/flexera-one/automation/automation-administration/managing-credentials-for-policy-access-to-external-systems/provider-specific-credentials#flexera) (*provider=flexera*) which has the following roles:
   - `policy_viewer`
 
