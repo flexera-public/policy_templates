@@ -8,7 +8,7 @@ category "Cost"
 severity "medium"
 default_frequency "daily"
 info(
-  version: "0.3.1",
+  version: "0.4.0",
   provider: "Azure",
   service: "Compute",
   policy_set: "Savings Plans",
@@ -34,6 +34,15 @@ parameter "param_azure_endpoint" do
   description "Select the API endpoint to use for Azure. Use default value of management.azure.com unless using Azure China."
   allowed_values "management.azure.com", "management.chinacloudapi.cn"
   default "management.azure.com"
+end
+
+parameter "param_retrieval_method" do
+  type "string"
+  category "Policy Settings"
+  label "Savings Plan Retrieval Method"
+  description "Select 'Billing Account' (default) for standard retrieval, or 'Resource RBAC' to retrieve Savings Plans accessible through resource-level permissions."
+  allowed_values "Billing Account", "Resource RBAC"
+  default "Billing Account"
 end
 
 parameter "param_days_expiration" do
@@ -173,8 +182,25 @@ datasource "ds_applied_policy" do
   end
 end
 
+datasource "ds_billing_account_requests" do
+  run_script $js_retrieval_gate, $param_retrieval_method, "Billing Account"
+end
+
+datasource "ds_rbac_requests" do
+  run_script $js_retrieval_gate, $param_retrieval_method, "Resource RBAC"
+end
+
+script "js_retrieval_gate", type: "javascript" do
+  parameters "retrieval_method", "expected_method"
+  result "result"
+  code <<-'EOS'
+    result = retrieval_method == expected_method ? [{}] : []
+  EOS
+end
+
 # Get list of Billing Accounts
 datasource "ds_billing_accounts" do
+  iterate $ds_billing_account_requests
   request do
     auth $auth_azure
     host $param_azure_endpoint
@@ -255,6 +281,53 @@ script "js_billing_details", type: "javascript" do
       }
     })
   EOS
+end
+
+datasource "ds_savings_plans_rbac" do
+  iterate $ds_rbac_requests
+  request do
+    auth $auth_azure
+    pagination $pagination_azure
+    host $param_azure_endpoint
+    path "/providers/Microsoft.BillingBenefits/savingsPlans"
+    query "api-version", "2026-06-01"
+  end
+  result do
+    encoding "json"
+    collect jmes_path(response, "value[*]") do
+      field "savingsPlanId", jmes_path(col_item, "id")
+      field "savingsPlanName", jmes_path(col_item, "name")
+      field "skuName", jmes_path(col_item, "sku.name")
+      field "term", jmes_path(col_item, "properties.term")
+      field "purchaseDate", jmes_path(col_item, "properties.purchaseDateTime")
+      field "expirationDate", jmes_path(col_item, "properties.expiryDateTime")
+      field "autoRenew", jmes_path(col_item, "properties.renew")
+    end
+  end
+end
+
+datasource "ds_selected_savings_plans" do
+  run_script $js_selected_savings_plans, $ds_savings_plan_order_details, $ds_savings_plans_rbac, $param_retrieval_method
+end
+
+script "js_selected_savings_plans", type: "javascript" do
+  parameters "billing_account_plans", "rbac_plans", "retrieval_method"
+  result "result"
+  code <<-'EOS'
+    if (retrieval_method == "Resource RBAC") {
+      result = rbac_plans
+
+      if (result.length == 0) {
+        console.log("Warning: Resource RBAC retrieval returned no Savings Plans. This may indicate that the configured Azure credential lacks Savings Plan-level RBAC access or no Savings Plans exist")
+      }
+    } else {
+      result = billing_account_plans
+    }
+  EOS
+end
+
+datasource "ds_rbac_retrieval_status" do
+  run_script $js_rbac_retrieval_status, $ds_savings_plans_rbac, $param_retrieval_method
 end
 
 # Get list of Savings Plan Order details
@@ -354,7 +427,7 @@ datasource "ds_savings_plan_order_details" do
 end
 
 datasource "ds_azure_expiring_savings_plans" do
-  run_script $js_azure_expiring_savings_plans, $ds_savings_plan_order_details, $ds_applied_policy, $param_days_expiration, $param_exclude_auto_renew, $param_exclude_expired, $param_incident_csv
+  run_script $js_azure_expiring_savings_plans, $ds_selected_savings_plans, $ds_applied_policy, $param_days_expiration, $param_exclude_auto_renew, $param_exclude_expired, $param_incident_csv
 end
 
 script "js_azure_expiring_savings_plans", type: "javascript" do
