@@ -6,6 +6,36 @@ This document contains the last 100 policy template merges for the `flexera-publ
 
 ## History
 
+### PR [#5203](https://github.com/flexera-public/policy_templates/pull/5203): POL-1875 Google Rightsize Cloud SQL Fixes
+
+*Minor Update*
+
+#### Description
+
+> `Google Rightsize Cloud SQL Instances`
+> - Fixed underutilized Cloud SQL instances using `db-*` machine types (e.g. `db-perf-optimized-N-16`, `db-custom-2-8192`) never receiving downsize recommendations.
+> - Added recommendations for custom machine types (`db-custom-*`) for MySQL and PostgreSQL.
+> - Recommendations now stay in the instance's edition and region, never increase vCPUs or memory, and no longer include shared-core machine types.
+> - Cross-family recommendations are limited to machine types with compatible storage and database engine support.
+> - Savings estimates now use Cloud SQL list prices that account for database engine and zonal or regional availability.
+> - Fixed the "Downsize Underutilized Cloud SQL Instances" action so it resizes the instance correctly and waits for the resize to complete.
+> - Corrected the service listed for this policy template to SQL.
+> - Fixed the policy sometimes recommending the wrong machine type, or using another instance's utilization data when an instance had none.
+>
+> `Google Rightsize Cloud SQL Recommender`
+> - Fixed an issue where the policy template failed with an error and produced no incidents whenever Google returned Cloud SQL recommendations. Recommendations are now correctly matched to their Cloud SQL instances.
+> - Fixed the current and recommended instance sizes not being populated for underutilized Cloud SQL instances.
+> - Fixed the "Downsize Underutilized Cloud SQL Instances" action, which previously could not resize Cloud SQL instances. It now changes the instance tier and waits for the resize to complete.
+> - Corrected the service listed for this policy template to SQL.
+>
+
+#### Metadata
+
+- **Policies**: [Google Rightsize Cloud SQL Instances](https://github.com/flexera-public/policy_templates/tree/master/cost/google/rightsize_cloudsql_instances/README.md), [Meta Parent: Google Rightsize Cloud SQL Instances](https://github.com/flexera-public/policy_templates/tree/master/cost/google/rightsize_cloudsql_instances/README.md), [Google Rightsize Cloud SQL Recommender](https://github.com/flexera-public/policy_templates/tree/master/cost/google/rightsize_cloudsql_recommendations/README.md), [Meta Parent: Google Rightsize Cloud SQL Recommender](https://github.com/flexera-public/policy_templates/tree/master/cost/google/rightsize_cloudsql_recommendations/README.md)
+- **Merged At**: 2026-12-09 13:10:01 UTC
+
+---
+
 ### PR [#5170](https://github.com/flexera-public/policy_templates/pull/5170): FOPTS-34335 Fixed Azure Savings Plan Retrieval
 
 #### Description
@@ -1801,23 +1831,6 @@ This document contains the last 100 policy template merges for the `flexera-publ
 
 - **Policies**: [Azure Idle ML Online Endpoints](https://github.com/flexera-public/policy_templates/tree/master/cost/azure/idle_ml_online_endpoints/README.md), [Meta Parent: Azure Idle ML Online Endpoints](https://github.com/flexera-public/policy_templates/tree/master/cost/azure/idle_ml_online_endpoints/README.md)
 - **Merged At**: 2026-06-26 12:07:18 UTC
-
----
-
-### PR [#4613](https://github.com/flexera-public/policy_templates/pull/4613): SQ-23518 Azure Storage Accounts Allowing Default Network Access Improvement
-
-*Minor Update*
-
-#### Description
-
-> `Azure Storage Accounts Allowing Default Network Access`
-> - Added "Treat Disabled Public Network Access as Compliant" parameter to optionally exclude storage accounts with public network access disabled from results. Default value preserves existing behavior.
->
-
-#### Metadata
-
-- **Policies**: [Azure Storage Accounts Allowing Default Network Access](https://github.com/flexera-public/policy_templates/tree/master/security/azure/storage_network_deny/README.md)
-- **Merged At**: 2026-06-25 19:01:27 UTC
 
 ---
 
