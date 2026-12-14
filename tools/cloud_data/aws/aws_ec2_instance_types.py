@@ -13,9 +13,20 @@ import requests
 import json
 import xmltodict
 import os
+import sys
+import time
 import boto3
 from botocore.auth import SigV4Auth
 from botocore.awsrequest import AWSRequest
+
+
+def fail(message):
+    """Emit a GitHub Actions error annotation and exit non-zero so the workflow run fails."""
+    # The ::error:: workflow command surfaces the message as an annotation on the run summary
+    # Newlines must be flattened or the annotation is cut off at the first line break
+    print(f"::error title=AWS EC2 Instance Types::{' '.join(message.split())}", flush=True)
+    print(f"ERROR: {message}", file=sys.stderr, flush=True)
+    sys.exit(1)
 
 
 def remove_duplicates(data):
@@ -76,17 +87,24 @@ def fetch_instance_types(region='us-east-1', max_retries=3):
         request = AWSRequest(method="GET", url=base_url, params=params)
         auth.add_auth(request)
         
-        # Retry logic
+        # Retry only transient errors (429/5xx); client errors such as 401/403 will not succeed on retry
         response = None
         for attempt in range(max_retries):
             response = requests.get(base_url, headers=dict(request.headers), params=params)
             if response.status_code == 200:
                 break
-            print(f"Attempt {attempt+1}/{max_retries} failed with status {response.status_code}. Retrying...")
+            print(f"Attempt {attempt+1}/{max_retries} failed with status {response.status_code}.")
+            if response.status_code != 429 and response.status_code < 500:
+                break
+            time.sleep(2 ** attempt)
         
         if response.status_code != 200:
-            print(f"Failed after {max_retries} attempts. Exiting pagination loop.")
-            break
+            fail(
+                f"AWS DescribeInstanceTypes request failed with HTTP {response.status_code}. "
+                f"Check that the AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY secrets are valid "
+                f"and have ec2:DescribeInstanceTypes permission. "
+                f"Response body: {response.text[:1000]}"
+            )
         
         response_dict = xmltodict.parse(response.content)
         resp_data = response_dict.get("DescribeInstanceTypesResponse", {})
@@ -340,6 +358,10 @@ def main():
     print("Gathering data from AWS API...")
     instance_list = fetch_instance_types()
     print(f"Retrieved {len(instance_list)} instance types.")
+    
+    # Never overwrite the existing data file with an empty result
+    if not instance_list:
+        fail("AWS returned zero instance types. Refusing to overwrite the existing data file.")
     
     print("Loading manual data...")
     manual_data = load_manual_data()
