@@ -1,0 +1,578 @@
+name "Flexera Automation Applied Policy Permissions"
+rs_pt_ver 20180301
+type "policy"
+short_description "Reports the Flexera permissions a service account needs to support the catalog policies applied in the organization, and lists the applied policies that are not from the catalog so they can be checked manually. See the [README](https://github.com/flexera-public/policy_templates/tree/master/automation/flexera/applied_policy_permissions) and [docs.flexera.com/flexera/EN/Automation](https://docs.flexera.com/flexera-one/automation/) to learn more."
+long_description ""
+doc_link "https://github.com/flexera-public/policy_templates/tree/master/automation/flexera/applied_policy_permissions"
+severity "low"
+category "Operational"
+default_frequency "weekly"
+info(
+  version: "0.1.0",
+  provider: "Flexera",
+  service: "Automation",
+  policy_set: "Automation",
+  hide_skip_approvals: "true"
+)
+
+###############################################################################
+# Parameters
+###############################################################################
+
+parameter "param_email" do
+  type "list"
+  category "Policy Settings"
+  label "Email Addresses"
+  description "A list of email addresses to notify."
+  default []
+end
+
+parameter "param_incident_table_size" do
+  type "number"
+  category "Incident Settings"
+  label "Incident Table Rows for Email Body (#)"
+  description "The number of results to include in the incident table in the incident email. Set to '0' to not show an incident table at all, and '100000' to include all results. Does not impact attached CSV files or the incident as presented in Flexera One."
+  allowed_values 0, 10, 50, 100, 200, 500, 1000, 10000, 100000
+  default 100000
+end
+
+parameter "param_incident_csv" do
+  type "string"
+  category "Incident Settings"
+  label "Attach CSV To Incident Email"
+  description "Whether or not to attach the results as a CSV file to the incident email."
+  allowed_values "true", "false"
+  default "false"
+end
+
+###############################################################################
+# Authentication
+###############################################################################
+
+credentials "auth_flexera" do
+  schemes "oauth2"
+  label "Flexera"
+  description "Select Flexera One OAuth2 credentials"
+  tags "provider=flexera"
+end
+
+###############################################################################
+# Datasources & Scripts
+###############################################################################
+
+# Get region-specific Flexera API endpoints
+datasource "ds_flexera_api_hosts" do
+  run_script $js_flexera_api_hosts, rs_optima_host
+end
+
+script "js_flexera_api_hosts", type: "javascript" do
+  parameters "rs_optima_host"
+  result "result"
+  code <<-'EOS'
+  host_table = {
+    "api.optima.flexeraeng.com": {
+      api: "api.flexera.com",
+      flexera: "api.flexera.com",
+      fsm: "api.fsm.flexeraeng.com",
+      grs: "grs-front.iam-us-east-1.flexeraeng.com",
+      ui: "app.flexera.com",
+      tld: "flexera.com"
+    },
+    "api.optima-eu.flexeraeng.com": {
+      api: "api.flexera.eu",
+      flexera: "api.flexera.eu",
+      fsm: "api.fsm-eu.flexeraeng.com",
+      grs: "grs-front.eu-central-1.iam-eu.flexeraeng.com",
+      ui: "app.flexera.eu",
+      tld: "flexera.eu"
+    },
+    "api.optima-apac.flexeraeng.com": {
+      api: "api.flexera.au",
+      flexera: "api.flexera.au",
+      fsm: "api.fsm-apac.flexeraeng.com",
+      grs: "grs-front.ap-southeast-2.iam-apac.flexeraeng.com",
+      ui: "app.flexera.au",
+      tld: "flexera.au"
+    },
+    "api.optima.flexeraengdev.com": {
+      api: "api.flexeratest.com",
+      flexera: "api.flexeratest.com",
+      fsm: "api.fsm.flexeraengdev.com",
+      grs: "grs-front.iam-us-east-1.flexeraengdev.com",
+      ui: "app.flexeratest.com",
+      tld: "flexeratest.com"
+    }
+  }
+
+  result = host_table[rs_optima_host]
+EOS
+end
+
+# Get applied policy metadata for use later
+datasource "ds_self_policy" do
+  request do
+    auth $auth_flexera
+    host val($ds_flexera_api_hosts, "flexera")
+    path join(["/policy/v1/orgs/", rs_org_id, "/projects/", rs_project_id, "/applied-policies", switch(policy_id, join(["/", policy_id]), "")])
+  end
+end
+
+# Get every project in the organization so applied policies can be gathered org-wide
+datasource "ds_projects" do
+  request do
+    auth $auth_flexera
+    host val($ds_flexera_api_hosts, "flexera")
+    path join(["/iam/v1/orgs/", rs_org_id, "/projects"])
+  end
+  result do
+    encoding "json"
+    collect jmes_path(response, "[*]") do
+      field "id", jmes_path(col_item, "id")
+      field "name", jmes_path(col_item, "name")
+    end
+  end
+end
+
+# Meta child policies are excluded; their permissions are covered by their meta parent
+datasource "ds_applied_policies" do
+  iterate $ds_projects
+  request do
+    auth $auth_flexera
+    host val($ds_flexera_api_hosts, "flexera")
+    path join(["/policy/v1/orgs/", rs_org_id, "/projects/", val(iter_item, "id"), "/applied-policies"])
+    query "filter", 'metaParentPolicyId eq "null"'
+    ignore_status [403, 404]
+  end
+  result do
+    encoding "json"
+    collect jmes_path(response, "values[*]") do
+      field "id", jmes_path(col_item, "id")
+      field "name", jmes_path(col_item, "name")
+      field "created_at", jmes_path(col_item, "createdAt")
+      field "created_by", jmes_path(col_item, "createdBy.email")
+      field "parent", jmes_path(col_item, "parent.ref")
+      field "policy_aggregate_id", jmes_path(col_item, "policyAggregateId")
+      field "published_template", jmes_path(col_item, "publishedTemplate")
+      field "scope", jmes_path(col_item, "scope")
+      field "project_id", val(iter_item, "id")
+      field "project_name", val(iter_item, "name")
+    end
+  end
+end
+
+datasource "ds_catalog_policies" do
+  request do
+    host "raw.githubusercontent.com"
+    path "/flexera-public/policy_templates/master/data/active_policy_list/active_policy_list.json"
+    header "User-Agent", "RS Policies"
+  end
+  result do
+    encoding "json"
+    collect jmes_path(response, "policies[*]") do
+      field "name", jmes_path(col_item, "name")
+      field "file_name", jmes_path(col_item, "file_name")
+    end
+  end
+end
+
+datasource "ds_master_permissions" do
+  request do
+    host "raw.githubusercontent.com"
+    path "/flexera-public/policy_templates/master/data/policy_permissions_list/master_policy_permissions_list.json"
+    header "User-Agent", "RS Policies"
+  end
+  result do
+    encoding "json"
+    collect jmes_path(response, "values[*]") do
+      field "id", jmes_path(col_item, "id")
+      field "name", jmes_path(col_item, "name")
+      field "providers", jmes_path(col_item, "providers")
+    end
+  end
+end
+
+datasource "ds_analysis" do
+  run_script $js_analysis, $ds_applied_policies, $ds_catalog_policies, $ds_master_permissions, $ds_self_policy, $ds_flexera_api_hosts, rs_org_id, policy_id
+end
+
+script "js_analysis", type: "javascript" do
+  parameters "ds_applied_policies", "ds_catalog_policies", "ds_master_permissions", "ds_self_policy", "ds_flexera_api_hosts", "rs_org_id", "policy_id"
+  result "result"
+  code <<-'EOS'
+  // Flexera permissions needed by every meta parent policy, regardless of the child policy it manages.
+  // Source: https://github.com/flexera-public/policy_templates/blob/master/README_META_POLICIES.md
+  var meta_parent_permissions = [
+    { name: "policy_manager", description: "Meta parent policies create, update, and delete child applied policies." },
+    { name: "policy_viewer", description: "Meta parent policies read applied policies, policy templates, published templates, and incidents." },
+    { name: "billing_center_viewer", description: "Meta parent policies read Flexera CCO billing data to discover the cloud accounts, subscriptions, and projects to apply child policies to." }
+  ]
+
+  var catalog_by_name = {}
+  _.each(ds_catalog_policies, function(catalog_policy) { catalog_by_name[catalog_policy['name']] = catalog_policy })
+
+  var permissions_by_path = {}
+  _.each(ds_master_permissions, function(entry) { permissions_by_path[entry['id']] = entry })
+
+  var permission_map = {}
+  var manual = []
+  var seen_aggregates = {}
+  var total_policies = 0
+  var catalog_count = 0
+  var meta_parent_count = 0
+
+  var meta_permission_map = {}
+
+  // is_meta_policy is true for permissions contributed by a meta parent policy
+  function addPermission(name, required, description, policy_name, is_meta_policy) {
+    if (permission_map[name] == undefined) {
+      permission_map[name] = { name: name, required: false, notes: {}, policies: {}, non_meta_present: false, non_meta_required: false }
+    }
+
+    var entry = permission_map[name]
+    entry['policies'][policy_name] = true
+
+    if (!is_meta_policy) {
+      entry['non_meta_present'] = true
+      if (required) { entry['non_meta_required'] = true }
+    }
+
+    if (required) {
+      entry['required'] = true
+    } else if (description) {
+      if (entry['notes'][description] == undefined) { entry['notes'][description] = {} }
+      entry['notes'][description][policy_name] = true
+    }
+  }
+
+  var ui_host = ds_flexera_api_hosts['ui']
+
+  function manualRow(policy, reason) {
+    var policy_url = "https://" + ui_host + "/orgs/" + rs_org_id + "/automation/applied-policies/projects/" + policy['project_id'] + "?policyId=" + policy['id']
+    var template_name = ""
+    if (policy['published_template'] != null && policy['published_template']['name'] != null) {
+      template_name = policy['published_template']['name']
+    }
+
+    return {
+      id: policy['id'],
+      name: policy['name'] + "||" + policy_url,
+      name_without_link: policy['name'],
+      project_id: policy['project_id'],
+      project_name: policy['project_name'],
+      scope: policy['scope'],
+      created_by: policy['created_by'],
+      created_at: policy['created_at'],
+      published_template: template_name,
+      reason: reason
+    }
+  }
+
+  _.each(ds_applied_policies, function(policy) {
+    // Skip meta child policies as a safeguard in case the API filter was not applied
+    if (policy['parent'] != null) { return }
+
+    // Policies applied to the whole org appear once per project; only count them once
+    if (policy['policy_aggregate_id'] != null) {
+      if (seen_aggregates[policy['policy_aggregate_id']]) { return }
+      seen_aggregates[policy['policy_aggregate_id']] = true
+    }
+
+    var template = policy['published_template']
+    var is_catalog = template != null && template['updatedBy'] != null && template['updatedBy']['email'] == 'support@flexera.com' && catalog_by_name[template['name']] != undefined
+
+    if (!is_catalog) {
+      // Exclude this policy itself from the manual review list
+      if (policy['id'] == policy_id) { return }
+
+      total_policies++
+
+      var reason = "Applied from a catalog other than the Flexera catalog."
+      if (template == null) {
+        reason = "Not applied from a published catalog template."
+      } else if (catalog_by_name[template['name']] == undefined) {
+        reason = "Published template was not found in the Flexera catalog."
+      }
+
+      manual.push(manualRow(policy, reason))
+      return
+    }
+
+    total_policies++
+    catalog_count++
+
+    var catalog_policy = catalog_by_name[template['name']]
+    var is_meta_parent = /_meta_parent\.pt$/.test(catalog_policy['file_name'])
+    var catalog_path = "./" + catalog_policy['file_name'].replace(/_meta_parent\.pt$/, ".pt")
+    var permission_entry = permissions_by_path[catalog_path]
+
+    if (is_meta_parent) { meta_parent_count++ }
+
+    var flexera_provider = null
+    if (permission_entry != undefined && permission_entry['providers'] != null) {
+      flexera_provider = _.find(permission_entry['providers'], function(provider) { return provider['name'] == 'flexera' })
+    }
+
+    // Templates with no entry (or no provider data) in the master list have unknown permissions
+    if (permission_entry == undefined || permission_entry['providers'] == null) {
+      var no_data_reason = "Flexera catalog policy, but no permission data was found in the master policy permissions list."
+      if (is_meta_parent) {
+        no_data_reason = "Flexera catalog meta parent policy, but no permission data was found for its child policy in the master policy permissions list."
+      }
+
+      manual.push(manualRow(policy, no_data_reason))
+    }
+
+    if (flexera_provider != null) {
+      _.each(flexera_provider['permissions'], function(permission) {
+        addPermission(permission['name'], permission['required'] == true, permission['description'], catalog_policy['name'], is_meta_parent)
+      })
+    }
+
+    if (is_meta_parent) {
+      _.each(meta_parent_permissions, function(permission) {
+        if (meta_permission_map[permission['name']] == undefined) {
+          meta_permission_map[permission['name']] = { name: permission['name'], description: permission['description'], policies: {} }
+        }
+
+        meta_permission_map[permission['name']]['policies'][catalog_policy['name']] = true
+      })
+    }
+  })
+
+  var permission_rows = _.map(_.values(permission_map), function(entry) {
+    // Notes explain why a permission is optional, so they are only useful when it is not required
+    var notes = []
+    if (!entry['required']) {
+      notes = _.map(_.keys(entry['notes']), function(description) {
+        return description + " (" + _.keys(entry['notes'][description]).length + " policies)"
+      })
+    }
+
+    var policy_names = _.keys(entry['policies']).sort()
+
+    return {
+      id: entry['name'],
+      permission: entry['name'],
+      requirement: entry['required'] ? "Required" : "Optional",
+      policy_count: policy_names.length,
+      policies: policy_names.join(', '),
+      notes: notes.join(' ')
+    }
+  })
+
+  var meta_permission_rows = _.map(_.values(meta_permission_map), function(entry) {
+    var main_entry = permission_map[entry['name']]
+    var needed_without_meta = "No - only needed because of meta parent policies"
+
+    if (main_entry != undefined && main_entry['non_meta_required']) {
+      needed_without_meta = "Yes - required by other catalog policies"
+    } else if (main_entry != undefined && main_entry['non_meta_present']) {
+      needed_without_meta = "Only optionally - other catalog policies only need it for optional features or actions"
+    }
+
+    var policy_names = _.keys(entry['policies']).sort()
+
+    return {
+      id: entry['name'],
+      permission: entry['name'],
+      needed_without_meta: needed_without_meta,
+      policy_count: policy_names.length,
+      policies: policy_names.join(', '),
+      notes: entry['description']
+    }
+  })
+
+  meta_permission_rows = _.sortBy(meta_permission_rows, function(row) { return row['permission'] })
+  permission_rows = _.sortBy(permission_rows, function(row) { return (row['requirement'] == "Required" ? "0" : "1") + row['permission'] })
+  manual = _.sortBy(manual, function(row) { return row['name_without_link'].toLowerCase() })
+
+  var policy_name = ds_self_policy['name']
+
+  if (permission_rows.length > 0) {
+    var required_count = _.where(permission_rows, { requirement: "Required" }).length
+    var optional_count = permission_rows.length - required_count
+
+    permission_rows[0]['policy_name'] = policy_name
+    permission_rows[0]['message'] = [
+      "Out of ", total_policies, " applied policies analyzed, ", catalog_count, " were applied from the Flexera catalog (",
+      meta_parent_count, " meta parent). ",
+      "A Flexera service account supporting these policies needs the following ", permission_rows.length, " permissions/roles: ",
+      required_count, " required and ", optional_count, " optional (typically only needed for taking action or for specific features). ",
+      "The permissions of the child policies managed by meta parent policies are included in this list. ",
+      "Any additional permissions needed by meta parent policies in general are listed separately and must also be granted."
+    ].join('')
+  }
+
+  if (meta_permission_rows.length > 0) {
+    var meta_only_count = _.filter(meta_permission_rows, function(row) { return row['needed_without_meta'].indexOf("No -") == 0 }).length
+
+    meta_permission_rows[0]['policy_name'] = policy_name
+    meta_permission_rows[0]['message'] = [
+      "Meta parent policies were found (", meta_parent_count, "). In addition to the permissions needed by their child policies, ",
+      "meta parent policies in general need the following ", meta_permission_rows.length, " Flexera permissions/roles. Permissions/roles only needed because of meta parent policies: ", meta_only_count, "."
+    ].join('')
+  }
+
+  if (manual.length > 0) {
+    manual[0]['policy_name'] = policy_name
+    manual[0]['message'] = [
+      "Out of ", total_policies, " applied policies analyzed, ", manual.length,
+      " could not be matched to Flexera permission data and should be checked manually to determine what permissions their Flexera credential needs. ",
+      "These policies were either not applied from the Flexera catalog or have no Flexera permission data available."
+    ].join('')
+  }
+
+  result = { permissions: permission_rows, meta_permissions: meta_permission_rows, manual: manual }
+EOS
+end
+
+datasource "ds_permissions" do
+  run_script $js_permissions, $ds_analysis
+end
+
+script "js_permissions", type: "javascript" do
+  parameters "ds_analysis"
+  result "result"
+  code <<-'EOS'
+  result = ds_analysis['permissions']
+EOS
+end
+
+datasource "ds_meta_permissions" do
+  run_script $js_meta_permissions, $ds_analysis
+end
+
+script "js_meta_permissions", type: "javascript" do
+  parameters "ds_analysis"
+  result "result"
+  code <<-'EOS'
+  result = ds_analysis['meta_permissions']
+EOS
+end
+
+datasource "ds_manual_policies" do
+  run_script $js_manual_policies, $ds_analysis
+end
+
+script "js_manual_policies", type: "javascript" do
+  parameters "ds_analysis"
+  result "result"
+  code <<-'EOS'
+  result = ds_analysis['manual']
+EOS
+end
+
+###############################################################################
+# Policy
+###############################################################################
+
+policy "pol_permissions" do
+  validate_each $ds_permissions do
+    summary_template "{{ with index data 0 }}{{ .policy_name }}{{ end }}: {{ len data }} Flexera Permissions Needed For Catalog Policies"
+    detail_template "{{ with index data 0 }}{{ .message }}{{ end }}"
+    check eq(val(item, "id"), "")
+    escalate $esc_email
+    export do
+      resource_level false
+      field "permission" do
+        label "Permission"
+      end
+      field "requirement" do
+        label "Requirement"
+      end
+      field "policy_count" do
+        label "Policy Template Count"
+      end
+      field "policies" do
+        label "Policy Templates"
+      end
+      field "notes" do
+        label "Notes"
+      end
+      field "id" do
+        label "ID"
+      end
+    end
+  end
+  validate_each $ds_meta_permissions do
+    summary_template "{{ with index data 0 }}{{ .policy_name }}{{ end }}: {{ len data }} Additional Flexera Permissions Needed For Meta Parent Policies"
+    detail_template "{{ with index data 0 }}{{ .message }}{{ end }}"
+    check eq(val(item, "id"), "")
+    escalate $esc_email
+    export do
+      resource_level false
+      field "permission" do
+        label "Permission"
+      end
+      field "needed_without_meta" do
+        label "Needed Without Meta Parent Policies"
+      end
+      field "policy_count" do
+        label "Meta Parent Policy Count"
+      end
+      field "policies" do
+        label "Meta Parent Policies"
+      end
+      field "notes" do
+        label "Notes"
+      end
+      field "id" do
+        label "ID"
+      end
+    end
+  end
+  validate_each $ds_manual_policies do
+    summary_template "{{ with index data 0 }}{{ .policy_name }}{{ end }}: {{ len data }} Applied Policies To Check Manually"
+    detail_template "{{ with index data 0 }}{{ .message }}{{ end }}"
+    check eq(val(item, "id"), "")
+    escalate $esc_email
+    export do
+      resource_level false
+      field "name" do
+        label "Applied Policy Name"
+        format "link-external"
+      end
+      field "reason" do
+        label "Reason"
+      end
+      field "published_template" do
+        label "Published Template"
+      end
+      field "project_name" do
+        label "Project Name"
+      end
+      field "project_id" do
+        label "Project ID"
+      end
+      field "scope" do
+        label "Scope"
+      end
+      field "created_by" do
+        label "Created By"
+      end
+      field "created_at" do
+        label "Date Applied"
+      end
+      field "name_without_link" do
+        label "Applied Policy Name (Unlinked)"
+      end
+      field "id" do
+        label "Applied Policy ID"
+      end
+    end
+  end
+end
+
+###############################################################################
+# Escalations
+###############################################################################
+
+escalation "esc_email" do
+  automatic true
+  label "Send Email"
+  description "Send incident email"
+  email $param_email do
+    attach_export_table $param_incident_csv
+    body_table_max_rows $param_incident_table_size
+  end
+end
