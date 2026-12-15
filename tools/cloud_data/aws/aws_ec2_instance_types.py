@@ -66,9 +66,18 @@ def safe_float(value):
 
 def fetch_instance_types(region='us-east-1', max_retries=3):
     """Fetch all EC2 instance types from AWS API with pagination."""
+    # Resolves credentials via the default boto3 chain, which includes the temporary
+    # role credentials (access key, secret key and session token) exported by
+    # aws-actions/configure-aws-credentials
     session = boto3.Session()
     credentials = session.get_credentials()
-    auth = SigV4Auth(credentials, 'ec2', region)
+    if credentials is None:
+        fail(
+            "No AWS credentials found. Ensure the 'Configure AWS Credentials' workflow step "
+            "ran successfully and that the job has the 'id-token: write' permission."
+        )
+    # SigV4Auth adds the X-Amz-Security-Token header automatically when a session token is present
+    auth = SigV4Auth(credentials.get_frozen_credentials(), 'ec2', region)
     
     base_url = f'https://ec2.{region}.amazonaws.com'
     base_params = {
@@ -101,8 +110,8 @@ def fetch_instance_types(region='us-east-1', max_retries=3):
         if response.status_code != 200:
             fail(
                 f"AWS DescribeInstanceTypes request failed with HTTP {response.status_code}. "
-                f"Check that the AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY secrets are valid "
-                f"and have ec2:DescribeInstanceTypes permission. "
+                f"Check that the assumed AWS IAM role is valid and has "
+                f"ec2:DescribeInstanceTypes permission. "
                 f"Response body: {response.text[:1000]}"
             )
         

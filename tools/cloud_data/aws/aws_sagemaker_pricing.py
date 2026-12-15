@@ -6,7 +6,9 @@ Produces: data/aws/aws_sagemaker_pricing.json
 Usage: python3 aws_sagemaker_pricing.py [--regions REGION [REGION ...]]
   (Run from the root of the policy_templates repository.)
 
-Note: Requires AWS credentials with the pricing:GetProducts permission.
+Note: Requires AWS credentials with the pricing:GetProducts permission. Credentials are
+      resolved via the default boto3 chain (e.g. the role credentials set by
+      aws-actions/configure-aws-credentials in GitHub Actions, or a local profile).
       The AWS Price List API is only available in us-east-1; this script always
       connects to us-east-1 regardless of which regions' prices are being fetched.
 """
