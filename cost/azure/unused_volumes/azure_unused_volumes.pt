@@ -8,7 +8,7 @@ severity "low"
 category "Cost"
 default_frequency "weekly"
 info(
-  version: "8.6.4",
+  version: "8.6.5",
   provider: "Azure",
   service: "Storage",
   policy_set: "Unused Volumes",
@@ -471,8 +471,10 @@ script "js_azure_disks_status_filtered", type: "javascript" do
   parameters "ds_azure_disks", "param_include_status"
   result "result"
   code <<-'EOS'
-  // Note: We filter for osType == null to filter out OS disks that VMs need to boot
-  // since these disks can't be detached/deleted without just deleting the VM itself
+  // Note: osType is only set for OS disks, so osType == null means the disk is a data disk.
+  // OS disks are only included if they are unattached, such as when they are left behind after a VM is deleted.
+  // OS disks in any other state are filtered out, since a VM may need them to boot. This includes the "Reserved"
+  // state, which means that the disk is attached to a VM that is stopped (deallocated).
 
   if (param_include_status != "All Volumes") {
     if (param_include_status == "Attached Volumes") {
@@ -481,12 +483,12 @@ script "js_azure_disks_status_filtered", type: "javascript" do
       })
     } else {
       result = _.filter(ds_azure_disks, function(disk) {
-        return disk['state'] == "Unattached" && disk['osType'] == null
+        return disk['state'] == "Unattached"
       })
     }
   } else {
     result = _.filter(ds_azure_disks, function(disk) {
-      return disk['osType'] == null
+      return disk['state'] == "Unattached" || disk['osType'] == null
     })
   }
 EOS

@@ -1,5 +1,9 @@
 # Changelog
 
+## v8.6.5
+
+- Fixed issue where unattached OS disks, such as those left behind after a VM is deleted, were not reported. OS disks that are attached to a VM, including a stopped VM, are still excluded.
+
 ## v8.6.4
 
 - Fixed HTTP request headers to use properly-cased "Content-Type" instead of "content-type" so the policy engine correctly overrides its default content type.
