@@ -9,6 +9,8 @@ If the volume is not getting deleted because it is locked, then the volume will 
 
 Note: Previous versions of this policy had the option to filter results by how long a volume was detached. This functionality did not work as expected due to Azure volume logs not recording detachment events. Such events are recorded in the logs of the VM the volume was detached from, and there is currently no way to determine the most recently attached VM for a volume through Azure's APIs. For this reason, this functionality was removed.
 
+Note: OS disks are only reported if they are unattached, such as when they are left behind after a VM is deleted. OS disks that are attached to a VM, including a stopped VM, are never reported because the VM needs them to boot.
+
 ### Policy Savings Details
 
 The policy includes the estimated monthly savings. The estimated monthly savings is recognized if the resource is terminated.
