@@ -141,6 +141,24 @@ The script loads several lookup tables from JSON files in the `data/` subdirecto
 | `data/gcp_recommender_permissions.json` | Maps GCP Recommender type IDs (e.g., `google.compute.instance.IdleResourceRecommender`) to their required IAM permission string. Add new recommender types here as Google releases them. |
 | `data/gcp_cwf_permissions.json` | Nested permission table for GCP Compute Engine operations performed via Cloud Workflow (CWF) `http_*` calls on resource selfLinks. Structure: `resource → HTTP method → action suffix → IAM permission`. |
 | `data/azure_sub_resource_permissions.json` | Maps Azure ARM sub-resource path suffixes (e.g., `agentPools`, `databases`) to their ARM RBAC permission strings. Used when the full ARM path has no `/providers/` segment but ends with a recognizable sub-resource. |
+| `data/flexera_api_permissions.json` | Maps Flexera API calls (HTTP method plus a path regex) to the Flexera IAM permission(s) they require. Rules are evaluated in order and the first match wins. |
+
+### Flexera Roles
+
+For Flexera API calls, the `permission` field contains the name of the Flexera IAM role needed to make the call rather than a permission. This helps determine which roles to assign to a service account and keeps policy template READMEs accurate.
+
+Each rule in `data/flexera_api_permissions.json` lists the required `permissions`. The script resolves them against the role definitions in [`data/flexera/iam_roles.json`](../../data/flexera/README.md) and selects the role with the fewest permissions that grants all of them. A rule can set `role` to pin a specific role when the least-privileged match is not the sensible choice; the script fails with an error if a pinned role does not grant the listed permissions, or if no role grants them.
+
+A rule with an empty `permissions` list means the call needs no Flexera One IAM role, so its `permission` is null. This is used for unauthenticated calls (the `api.xe-auth.flexeraeng.com` currency conversion API) and for no-op requests. If such a rule also sets `role`, that text is reported as-is. The FlexNet Manager SOAP API (`slo.app.flexera.com`) uses this to report the `Web Service` role, which is a FlexNet Manager role rather than a Flexera One IAM role.
+
+Flexera API paths that are assembled at runtime are resolved before matching:
+
+- Paths built with `join([...])` or `+` in Cloud Workflow `http_request` calls (for example `href: $href`) are rebuilt as path templates. Where the value comes from a datasource field such as `href`, every datasource that can populate that field is considered, and only the candidate paths that match a rule are kept.
+- A `verb: $verb` variable is expanded to each HTTP method assigned to it in the `define` block.
+- `val(iter_item, "host")` and `val(iter_item, "path")` in an authenticated Flexera datasource are resolved from the script that builds the iterated list.
+- Calls whose host is a Kubecost or S3 endpoint set by a parameter are attributed to those services instead of Flexera.
+
+Flexera API calls that still match no rule have a null `permission`.
 
 ## Automated Workflow
 

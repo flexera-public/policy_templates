@@ -24,6 +24,7 @@ This Policy Template uses [Credentials](https://docs.flexera.com/flexera-one/aut
 
 - [**Flexera Credential**](https://docs.flexera.com/flexera-one/automation/automation-administration/managing-credentials-for-policy-access-to-external-systems/provider-specific-credentials#flexera) (*provider=flexera*) which has the following roles:
   - `billing_center_viewer`
+  - `policy_viewer`
   - `billing_center_admin`*
 
   \* Only required for taking action (renaming a Billing Center, updating a Billing Center's description, or deleting a Billing Center); the policy will still function in a read-only reporting capacity without this role.

@@ -64,7 +64,7 @@ This Policy Template uses [Credentials](https://docs.flexera.com/flexera-one/aut
   - `policy_viewer`
   - `policy_manager`*
 
-  \* Only required for taking action (updating applied policies); the policy will still function in a read-only capacity without these permissions.
+  \* Only required for taking action (updating or deleting outdated applied policies); the policy will still function in a read-only capacity without these permissions.
 
 The [Provider-Specific Credentials](https://docs.flexera.com/flexera-one/automation/automation-administration/managing-credentials-for-policy-access-to-external-systems/provider-specific-credentials) page in the docs has detailed instructions for setting up Credentials for the most common providers.
 
