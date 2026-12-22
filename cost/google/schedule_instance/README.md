@@ -95,7 +95,6 @@ This Policy Template uses [Credentials](https://docs.flexera.com/flexera-one/aut
   ‡ Only required for `Terminate Instance` Action; the policy will still start/stop instance without this permission.
 
 - [**Flexera Credential**](https://docs.flexera.com/flexera-one/automation/automation-administration/managing-credentials-for-policy-access-to-external-systems/provider-specific-credentials#flexera) (*provider=flexera*) which has the following roles:
-  - `billing_center_viewer`
   - `policy_viewer`
   - `policy_manager`*
 

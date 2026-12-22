@@ -25,6 +25,7 @@ import csv
 import json
 import argparse
 import urllib.parse
+import urllib.request
 from pathlib import Path
 
 
@@ -48,6 +49,123 @@ def _load_data_file(filename):
     """
     with open(_TOOL_DIR / 'data' / filename) as f:
         return json.load(f)
+
+
+# Flexera IAM role definitions (name -> list of permissions), shared with the rest of the repo
+_FLEXERA_IAM_ROLES_FILE = _TOOL_DIR.parent.parent / 'data' / 'flexera' / 'iam_roles.json'
+
+
+# Public Flexera One OpenAPI spec. Where it lists the permissions an operation requires, it is
+# treated as the source of truth for Flexera API calls (data/flexera_api_permissions.json is the
+# fallback for operations the spec does not cover or does not annotate).
+OPENAPI_SPEC_URL = 'https://raw.githubusercontent.com/flexera-public/unified-openapi/refs/heads/main/openapi3.json'
+
+_OPENAPI_SCOPES_RE = re.compile(r'\*\*Required security scopes for [^*]+\*\*:\n((?:[ \t]*\* .*(?:\n|$))+)')
+_OPENAPI_METHODS = ('get', 'post', 'put', 'patch', 'delete')
+
+
+def load_flexera_openapi_operations(source, timeout=60):
+    """Load the Flexera OpenAPI spec (a URL or local file path) into a list of operations.
+
+    Each operation is {'method', 'path', 'regex', 'placeholders', 'permissions'}. `permissions` holds
+    the IAM permissions in the operation's "Required security scopes" description (all of them are
+    required; the generic `common:*` scopes are ignored) and is empty when the spec does not say.
+    Operations are sorted so that paths with fewer {placeholders} are matched first, which keeps
+    `/costs/export` from being swallowed by `/costs/{id}`.
+    """
+    if re.match(r'https?://', source):
+        with urllib.request.urlopen(source, timeout=timeout) as response:
+            spec = json.load(response)
+    else:
+        with open(source) as f:
+            spec = json.load(f)
+
+    operations = []
+    for path, path_item in spec.get('paths', {}).items():
+        regex = re.compile('^' + re.sub(r'\\\{[^}]+\\\}', '[^/]+', re.escape(path.rstrip('/'))) + '/?$')
+        for method, operation in path_item.items():
+            if method not in _OPENAPI_METHODS:
+                continue
+            scopes = _OPENAPI_SCOPES_RE.search(operation.get('description') or '')
+            permissions = []
+            if scopes:
+                first_scope = scopes.group(1).strip().split('\n')[0]
+                for scope in re.sub(r'^\s*\*\s*|`', '', first_scope).split('+'):
+                    if scope.strip() and not scope.startswith('common:'):
+                        permissions.append(scope.strip())
+            operations.append({
+                'method': method.upper(),
+                'path': path,
+                'regex': regex,
+                'placeholders': path.count('{'),
+                'permissions': sorted(set(permissions)),
+            })
+    operations.sort(key=lambda op: op['placeholders'])
+    return operations
+
+
+def _load_flexera_iam_roles():
+    """Return {role name: set of permissions} from data/flexera/iam_roles.json."""
+    with open(_FLEXERA_IAM_ROLES_FILE) as f:
+        return {r['name']: set(r.get('permissions', [])) for r in json.load(f)}
+
+
+def _least_privileged_roles(required, roles):
+    """Return the role, or comma-separated pair of roles, granting `required` with the fewest permissions.
+
+    Candidates are compared by the number of distinct permissions they grant in total, then by
+    role count, then by name. Returns None if no single role or pair of roles covers `required`.
+    """
+    # Only roles that hold at least one required permission can contribute to a solution.
+    relevant = {name: perms for name, perms in roles.items() if perms & required}
+    best = None
+    names = sorted(relevant)
+    for i, a in enumerate(names):
+        if required <= relevant[a]:
+            key = (len(relevant[a]), 1, a)
+            best = min(best, key) if best else key
+        for b in names[i + 1:]:
+            if required <= relevant[a] | relevant[b]:
+                key = (len(relevant[a] | relevant[b]), 2, f"{a}, {b}")
+                best = min(best, key) if best else key
+    return best[2] if best else None
+
+
+def _load_flexera_api_role_rules():
+    """Compile data/flexera_api_permissions.json into rules that resolve to a Flexera IAM role.
+
+    Each rule's required permissions are resolved against data/flexera/iam_roles.json to the
+    role (or, when no single role holds all of them, the pair of roles) that grants the fewest
+    distinct permissions overall, unless the rule pins a role. A pair is reported as a
+    comma-separated, alphabetically sorted string such as "billing_center_admin, iam_admin".
+    A rule with a truthy `spec_override` keeps its own permissions even where the OpenAPI spec
+    lists different ones; the value should explain why.
+    Raises ValueError if a rule references an unknown permission or a pinned role that does not
+    hold the required permissions, so stale data fails loudly instead of producing wrong output.
+    """
+    roles = _load_flexera_iam_roles()
+
+    compiled = []
+    for rule in _load_data_file('flexera_api_permissions.json')['rules']:
+        required = set(rule['permissions'])
+        pinned = rule.get('role')
+        if not required:
+            # Calls that need no Flexera IAM role (unauthenticated, no-op, or a non-IAM
+            # role such as the FlexNet Manager "Web Service" role named by the rule).
+            role = pinned
+        elif pinned:
+            if pinned not in roles or not required <= roles[pinned]:
+                raise ValueError(f"Role '{pinned}' does not grant {sorted(required)} (rule path {rule['path']})")
+            role = pinned
+        else:
+            role = _least_privileged_roles(required, roles)
+            if not role:
+                raise ValueError(f"No Flexera role or pair of roles grants {sorted(required)} (rule path {rule['path']})")
+        methods = rule['method']
+        methods = [methods] if isinstance(methods, str) else methods
+        compiled.append((set(m.upper() for m in methods), re.compile(rule['path']), role, sorted(required), bool(rule.get('spec_override'))))
+    return compiled
+
 
 class PolicyTemplateParser:
     """Parser for Flexera Policy Template files."""
@@ -141,6 +259,25 @@ class PolicyTemplateParser:
         "vm":               "Microsoft.Compute/virtualMachines",
         "virtual_machine":  "Microsoft.Compute/virtualMachines",
     }
+
+    # ----- Flexera constants -----
+
+    # Hosts of the Flexera platform APIs that data/flexera_api_permissions.json covers
+    FLEXERA_API_HOSTS = ('{flexera_api_host}', '{rs_optima_host}', '{rs_governance_host}')
+
+    # Other Flexera-operated hosts covered by the rules: the FlexNet Manager SOAP API and the
+    # currency conversion API
+    FLEXERA_OTHER_HOSTS_RE = re.compile(r'^(?:api\.app|slo(?:-uat)?\.app\.flexera|api\.xe-auth\.flexeraeng)')
+
+    # Compiled from data/flexera_api_permissions.json and data/flexera/iam_roles.json
+    FLEXERA_ROLE_RULES = _load_flexera_api_role_rules()
+    FLEXERA_IAM_ROLES = _load_flexera_iam_roles()
+    # Set by main() via load_flexera_openapi_operations(); empty means "rules file only"
+    FLEXERA_OPENAPI_OPS = []
+    # Calls where the OpenAPI spec and the rules file disagree on required permissions
+    FLEXERA_OPENAPI_CONFLICTS = set()
+    # Calls where a `spec_override` rule deliberately differs from the OpenAPI spec
+    FLEXERA_OPENAPI_OVERRIDES = set()
 
     # ----- GCP constants -----
 
@@ -676,7 +813,14 @@ class PolicyTemplateParser:
                     if 'iter_item' in val_content:
                         # This is iterating over data from previous datasource
                         # Try to infer the service from auth or other context
-                        if 'auth $auth_aws' in datasource_body:
+                        iter_field_m = re.search(r'iter_item,\s*["\']([^"\']+)["\']', val_content)
+                        iter_host = (
+                            self._resolve_iterate_field_from_script(datasource_body, iter_field_m.group(1))
+                            if iter_field_m and 'auth $auth_flexera' in datasource_body else None
+                        )
+                        if iter_host == 'flexera_api_host':
+                            request_info['host'] = iter_host
+                        elif 'auth $auth_aws' in datasource_body:
                             # AWS authentication - likely S3 bucket host
                             request_info['host'] = '{bucket}.s3.amazonaws.com'
                         elif 'auth $auth_azure' in datasource_body or 'auth $auth_google' in datasource_body:
@@ -685,9 +829,16 @@ class PolicyTemplateParser:
                         else:
                             # Unknown - use generic placeholder
                             request_info['host'] = '{dynamic_host}'
-                    else:
+                    elif 'kubecost' in val_content.lower():
+                        request_info['host'] = '{kubecost_host}'
+                    elif 'flexera' in val_content.lower() or 'auth $auth_flexera' in datasource_body:
                         # This is a Flexera API call using dynamic host lookup
                         request_info['host'] = 'flexera_api_host'
+                    elif 'auth $auth_aws' in datasource_body:
+                        # Host comes from another datasource (e.g. an S3 bucket hostname)
+                        request_info['host'] = '{bucket}.s3.amazonaws.com'
+                    else:
+                        request_info['host'] = '{dynamic_host}'
                 else:
                     # Try bare variable pattern (e.g., host rs_optima_host, host rs_governance_host)
                     bare_var_match = re.search(r'host\s+(rs_\w+)', datasource_body)
@@ -812,7 +963,10 @@ class PolicyTemplateParser:
                         uri_path = self._resolve_uri_field_from_iterate(datasource_body)
                         request_info['path'] = uri_path if uri_path else '/{dynamic}'
                     else:
-                        request_info['path'] = '/{dynamic}'
+                        iter_path = None
+                        if arm_field_match and 'auth $auth_flexera' in datasource_body:
+                            iter_path = self._resolve_iterate_field_from_script(datasource_body, arm_field_match.group(1))
+                        request_info['path'] = iter_path if iter_path and iter_path.startswith('/') else '/{dynamic}'
                 else:
                     request_info['path'] = '/'
 
@@ -1873,13 +2027,57 @@ class PolicyTemplateParser:
     # ------------------------------------------------------------------ #
 
     def _determine_api_permission(self, endpoint, method, api_service, request_info, operation):
-        """Return the IAM permission string for an API call, or None if undetermined."""
+        """Return the IAM permission string for an API call, or None if undetermined.
+
+        For Flexera API calls the value is the name of the Flexera IAM role needed
+        to make the call rather than a permission.
+        """
         if api_service == 'AWS':
             return self._aws_permission(endpoint, method, request_info, operation)
         elif api_service == 'Azure':
             return self._azure_permission(endpoint, method, request_info, operation)
         elif api_service == 'GCP':
             return self._gcp_permission(endpoint, method, request_info, operation)
+        elif api_service == 'Flexera':
+            return self._flexera_role(endpoint, method)
+        return None
+
+    def _flexera_role(self, endpoint, method):
+        """Return the Flexera IAM role needed for a Flexera API call, or None if undetermined."""
+        match = re.match(r'https?://([^/?]+)([^?]*)', endpoint or '')
+        if not match:
+            return None
+        host, path = match.group(1), match.group(2) or '/'
+        if host not in self.FLEXERA_API_HOSTS and not self.FLEXERA_OTHER_HOSTS_RE.match(host):
+            return None
+        method = (method or '').upper()
+        rule = next(((role, perms, override) for methods, path_re, role, perms, override in self.FLEXERA_ROLE_RULES
+                     if method in methods and path_re.search(path)), None)
+        spec_op = self._openapi_operation(method, path)
+        if not spec_op or not spec_op['permissions']:
+            return rule[0] if rule else None
+        if rule and rule[2]:
+            if set(rule[1]) != set(spec_op['permissions']):
+                self.FLEXERA_OPENAPI_OVERRIDES.add((method, spec_op['path'], tuple(sorted(rule[1])), tuple(spec_op['permissions'])))
+            return rule[0]
+
+        required = set(spec_op['permissions'])
+        if rule and rule[1] and set(rule[1]) != required:
+            self.FLEXERA_OPENAPI_CONFLICTS.add((method, spec_op['path'], tuple(sorted(rule[1])), tuple(sorted(required))))
+        # Keep the rule's pinned role when it is a role that satisfies what the spec requires
+        if rule and rule[0] in self.FLEXERA_IAM_ROLES and required <= self.FLEXERA_IAM_ROLES[rule[0]]:
+            return rule[0]
+        role = _least_privileged_roles(required, self.FLEXERA_IAM_ROLES)
+        if role is None:
+            self.FLEXERA_OPENAPI_CONFLICTS.add((method, spec_op['path'], 'no role grants', tuple(sorted(required))))
+            return rule[0] if rule else None
+        return role
+
+    def _openapi_operation(self, method, path):
+        """Return the OpenAPI spec operation for a Flexera API method and path, or None."""
+        for op in self.FLEXERA_OPENAPI_OPS:
+            if op['method'] == method and op['regex'].match(path):
+                return op
         return None
 
     def _aws_service_from_host(self, host):
@@ -3011,6 +3209,160 @@ class PolicyTemplateParser:
         self._define_blocks_cache = define_blocks
         return define_blocks
 
+    # ===== FLEXERA PATH RESOLUTION =====
+    # Flexera API requests are often built from hrefs or paths that are assembled at runtime
+    # (join([...]) expressions, string concatenation, or values copied from an upstream
+    # datasource). These helpers rebuild the path template so the call can be matched to a role.
+
+    FLEXERA_HOST_NAMES = ('rs_optima_host', 'flexera_api_host', 'rs_governance_host')
+
+    def _is_flexera_host(self, host):
+        return (host or '').strip('{}') in self.FLEXERA_HOST_NAMES
+
+    def _split_top_level(self, s, sep):
+        """Split on a one-character separator, ignoring separators inside quotes or brackets."""
+        parts, current, depth, quote = [], '', 0, None
+        for ch in s:
+            if quote:
+                current += ch
+                if ch == quote:
+                    quote = None
+            elif ch in ('"', "'"):
+                quote = ch
+                current += ch
+            elif ch in '([{':
+                depth += 1
+                current += ch
+            elif ch in ')]}':
+                depth -= 1
+                current += ch
+            elif ch == sep and depth == 0:
+                parts.append(current.strip())
+                current = ''
+            else:
+                current += ch
+        if current.strip():
+            parts.append(current.strip())
+        return parts
+
+    def _path_piece(self, piece):
+        """Convert one element of a path expression into a template fragment."""
+        piece = piece.strip()
+        quoted = re.match(r'^(["\'])(.*)\1$', piece, re.DOTALL)
+        if quoted:
+            return quoted.group(2)
+        name = piece.lstrip('$')
+        if name == 'rs_org_id':
+            return '{org}'
+        if name == 'rs_project_id':
+            return '{project}'
+        return '{id}'
+
+    def _expr_to_path_template(self, expr):
+        """Convert a join([...]) or "a" + b + "c" expression into a path template.
+
+        Returns None when the expression has no string literal to anchor the path.
+        """
+        expr = expr.strip().rstrip(',')
+        join_m = re.match(r'^join\(\s*\[(.*)\]\s*(?:,\s*(?:""|\'\'))?\s*\)$', expr, re.DOTALL)
+        pieces = self._split_top_level(join_m.group(1), ',') if join_m else self._split_top_level(expr, '+')
+        if not any(re.match(r'^["\']', p) for p in pieces):
+            return None
+        return self._join_path_pieces(pieces)
+
+    def _join_path_pieces(self, pieces):
+        """Concatenate path pieces; a runtime value is its own segment unless it follows a slash."""
+        result = ''
+        for piece in pieces:
+            fragment = self._path_piece(piece)
+            if fragment == '{id}' and result and not result.endswith('/'):
+                fragment = '/{id}'
+            result += fragment
+        return result
+
+    def _href_field_origins(self, field):
+        """Find the Flexera path templates a datasource field named `field` can hold.
+
+        Looks for `field "<field>", join([...])` declarations and for fields copied straight
+        from the API response (`jmes_path(col_item, "<field>")`), in which case the origin is
+        the item path under the datasource's own request path.
+        """
+        origins = []
+        for m in re.finditer(r'\bfield\s+"%s"\s*,\s*(join\(\[[^\n]*\]\))' % re.escape(field), self.content):
+            tmpl = self._expr_to_path_template(m.group(1))
+            if tmpl and tmpl.startswith('/') and tmpl not in origins:
+                origins.append(tmpl)
+        for ds in self._extract_datasources():
+            if not re.search(r'\bfield\s+"%s"\s*,\s*jmes_path\(col_item,\s*"%s"\)' % (re.escape(field), re.escape(field)), ds['body']):
+                continue
+            info = self._extract_request_info(ds['body'])
+            if self._is_flexera_host(info.get('host')) and info.get('path', '').startswith('/'):
+                tmpl = info['path'].rstrip('/') + '/{id}'
+                tmpl = re.sub(r'/orgs/(?:\{dynamic\})?/', '/orgs/{org}/', tmpl)
+                tmpl = re.sub(r'/projects/(?:\{dynamic\})?/', '/projects/{project}/', tmpl)
+                if tmpl not in origins:
+                    origins.append(tmpl)
+        return origins
+
+    def _resolve_flexera_cwf_paths(self, var_expr, define_body):
+        """Resolve the href variable of a Flexera CWF http_request to candidate path templates.
+
+        Handles `$href = $item["href"]`, `$href = $item["href"] + "/resolve"` and
+        `$href = join([...])` assignments, tracing `$item["field"]` back to the datasource
+        fields that populate it. Returns a list of candidate paths (possibly empty).
+        """
+        name = re.escape(var_expr.strip().lstrip('$'))
+        assign = re.search(r'\$' + name + r'\s*=\s*([^\n]+)', define_body)
+        if not assign:
+            return []
+        rhs = assign.group(1).strip()
+        if rhs.startswith('join('):
+            tmpl = self._expr_to_path_template(rhs)
+            return [tmpl] if tmpl else []
+        options = ['']
+        for piece in self._split_top_level(rhs, '+'):
+            field_m = re.match(r'^\$\w+\[\s*["\']([^"\']+)["\']\s*\]$', piece)
+            if field_m:
+                choices = self._href_field_origins(field_m.group(1)) or ['{id}']
+            elif piece.startswith('join('):
+                choices = [self._expr_to_path_template(piece) or '{id}']
+            else:
+                choices = [self._path_piece(piece)]
+            options = [o + c for o in options for c in choices][:20]
+        return [o for o in options if o.startswith('/')]
+
+    def _prefer_role_matching_calls(self, methods, paths):
+        """Pair every method with every candidate path, keeping only the pairs that match a
+        Flexera role rule (or, failing that, an OpenAPI spec operation) when any do (otherwise just the first method and path)."""
+        pairs = [(m, p) for m in methods for p in paths]
+        matching = [
+            (m, p) for m, p in pairs
+            if any(m.upper() in ms and rx.search(p) for ms, rx, _role, _perms, _override in self.FLEXERA_ROLE_RULES)
+        ] or [(m, p) for m, p in pairs if self._openapi_operation(m.upper(), p)]
+        return matching or pairs[:1]
+
+    def _resolve_iterate_field_from_script(self, datasource_body, field):
+        """Resolve `val(iter_item, "<field>")` to the expression the iterated datasource's script
+        assigns to `<field>`, rebuilt as a template (hosts resolve to the Flexera API host).
+        """
+        iter_m = re.search(r'\biterate\s+\$(ds_\w+)', datasource_body)
+        if not iter_m:
+            return None
+        ds_m = re.search(r'datasource\s+"%s"\s+do\b(.+?)\nend\b' % re.escape(iter_m.group(1)), self.content, re.DOTALL)
+        script_ref = re.search(r'run_script\s+\$(\w+)', ds_m.group(1)) if ds_m else None
+        if not script_ref:
+            return None
+        script_m = re.search(r'script\s+"%s"[^\n]*\bdo\b(.+?)\nend\b' % re.escape(script_ref.group(1)), self.content, re.DOTALL)
+        if not script_m:
+            return None
+        field_m = re.search(r'\b%s\s*:\s*([^\n]+?),?\s*\n' % re.escape(field), script_m.group(1))
+        if not field_m:
+            return None
+        expr = field_m.group(1).strip().rstrip(',')
+        if re.match(r'^\w*flexera_api_hosts\s*\[\s*["\']flexera["\']\s*\]$', expr):
+            return 'flexera_api_host'
+        return self._expr_to_path_template(expr)
+
     def _resolve_uri_field_from_iterate(self, datasource_body):
         """When path val(iter_item, 'uri') is used, try to find the URI pattern by
         looking at the generator script of the iterate datasource."""
@@ -3281,6 +3633,14 @@ class PolicyTemplateParser:
                 # is found even when the request body is held in a separate dict variable.
                 verb_match = re.search(r'\bverb:\s*"([^"]+)"', call_body, re.IGNORECASE)
                 method = verb_match.group(1).upper() if verb_match else (method_from_func or 'GET')
+                # verb: $var where the variable is assigned string literals (e.g. "post" or "put")
+                methods = [method]
+                verb_var_m = re.search(r'\bverb:\s*\$(\w+)\s*[,\n)]', call_body)
+                if verb_var_m:
+                    assigned = re.findall(r'\$' + re.escape(verb_var_m.group(1)) + r'\s*=\s*"([A-Za-z]+)"', define_body)
+                    if assigned:
+                        methods = list(dict.fromkeys(m.upper() for m in assigned))
+                        method = methods[0]
 
                 # Parse auth for cloud provider inference (also check the expanded body
                 # when the request was built in a separate dict variable).
@@ -3359,9 +3719,14 @@ class PolicyTemplateParser:
                         path_start = join_url_m.group(2)
                         resolved_host = self._resolve_cwf_host(cwf_host_var, define_body)
                         if resolved_host:
+                            full_path = path_start + '/{id}'
+                            if self._is_flexera_host(resolved_host):
+                                join_pieces = self._split_top_level(
+                                    re.match(r'join\(\s*\[(.*)\]\s*(?:,\s*(?:""|\'\'))?\s*\)$', url_expr, re.DOTALL).group(1), ',')
+                                full_path = self._join_path_pieces(join_pieces[2:]) or full_path
                             request_info = {
                                 'host': resolved_host,
-                                'path': path_start + '/{id}',
+                                'path': full_path,
                                 'method': method,
                                 'query_params': {}, 'body_params': {}, 'headers': {},
                             }
@@ -3577,6 +3942,7 @@ class PolicyTemplateParser:
 
                 # Parse href or path
                 path = None
+                extra_paths = []
                 href_match = re.search(r'\b(?:href|path):\s*"([^"]+)"', expanded_call_body)
                 if href_match:
                     path = href_match.group(1)
@@ -3585,6 +3951,8 @@ class PolicyTemplateParser:
                     if join_match:
                         strings = re.findall(r'"([^"]+)"', join_match.group(1))
                         path = '/{id}'.join(strings) if strings else '/{id}'
+                        if self._is_flexera_host(host):
+                            path = self._expr_to_path_template('join([' + join_match.group(1) + '])') or path
                     else:
                         var_match = re.search(r'\b(?:href|path):\s*(\$\S+)', expanded_call_body)
                         if var_match:
@@ -3638,6 +4006,11 @@ class PolicyTemplateParser:
                                     )
                                     if resolved:
                                         path = resolved
+                                if not path and self._is_flexera_host(host):
+                                    flexera_paths = self._resolve_flexera_cwf_paths(var_expr, define_body)
+                                    if flexera_paths:
+                                        path = flexera_paths[0]
+                                        extra_paths = flexera_paths[1:]
                                 if not path:
                                     # Check for join([...]) variable assignment:
                                     # $varname = join(["/prefix/", $var["field"], ...])
@@ -3704,26 +4077,28 @@ class PolicyTemplateParser:
                             for kv in re.finditer(r'"([^"]+)"\s*:\s*"([^"]+)"', qs_assign.group(1)):
                                 query_params[kv.group(1)] = kv.group(2)
 
-                request_info = {
-                    'host': host, 'path': path, 'method': method,
-                    'query_params': query_params, 'body_params': {}, 'headers': headers,
-                }
+                candidate_calls = self._prefer_role_matching_calls(methods, [path] + extra_paths)
+                for method, path in candidate_calls:
+                    request_info = {
+                        'host': host, 'path': path, 'method': method,
+                        'query_params': query_params, 'body_params': {}, 'headers': headers,
+                    }
 
-                endpoint = self._build_endpoint_url(request_info)
-                if not endpoint:
-                    continue
+                    endpoint = self._build_endpoint_url(request_info)
+                    if not endpoint:
+                        continue
 
-                api_service = self._determine_api_service(host, path)
-                operation = self._extract_operation_name(endpoint, method, api_service, request_info)
-                permission = self._determine_api_permission(endpoint, method, api_service, request_info, operation)
+                    api_service = self._determine_api_service(host, path)
+                    operation = self._extract_operation_name(endpoint, method, api_service, request_info)
+                    permission = self._determine_api_permission(endpoint, method, api_service, request_info, operation)
 
-                api_calls.append({
-                    'policy_name': self.policy_name,
-                    'datasource_name': 'define_' + define_name,
-                    'method': method, 'endpoint': endpoint,
-                    'operation': operation, 'field': '{entire response}',
-                    'api_service': api_service, 'permission': permission,
-                })
+                    api_calls.append({
+                        'policy_name': self.policy_name,
+                        'datasource_name': 'define_' + define_name,
+                        'method': method, 'endpoint': endpoint,
+                        'operation': operation, 'field': '{entire response}',
+                        'api_service': api_service, 'permission': permission,
+                    })
 
         return api_calls
 
@@ -3744,6 +4119,9 @@ class PolicyTemplateParser:
             # If request uses a script, extract info from the script
             if request_info['script_name']:
                 script_request = self._extract_request_from_script(request_info['script_name'])
+                if 'request do' not in datasource['body'] and not (script_request and script_request['path']):
+                    # Pure data-transformation script: it builds no request, so it makes no API call
+                    continue
                 if script_request:
                     # Merge script request info
                     if script_request['host']:
@@ -4049,7 +4427,30 @@ def main():
         default=False,
         help='Print per-policy progress and warning details.'
     )
+    parser.add_argument(
+        '--openapi-spec',
+        metavar='URL_OR_FILE',
+        default=OPENAPI_SPEC_URL,
+        help='Flexera OpenAPI spec used as the source of truth for Flexera API permissions '
+             '(default: %(default)s).'
+    )
+    parser.add_argument(
+        '--no-openapi',
+        action='store_true',
+        default=False,
+        help='Do not load the OpenAPI spec; use only data/flexera_api_permissions.json.'
+    )
     args = parser.parse_args()
+
+    if not args.no_openapi:
+        try:
+            PolicyTemplateParser.FLEXERA_OPENAPI_OPS = load_flexera_openapi_operations(args.openapi_spec)
+            annotated = sum(1 for op in PolicyTemplateParser.FLEXERA_OPENAPI_OPS if op['permissions'])
+            print(f"Loaded {len(PolicyTemplateParser.FLEXERA_OPENAPI_OPS)} OpenAPI operations "
+                  f"({annotated} with required permissions) from {args.openapi_spec}")
+        except Exception as e:
+            print(f"Warning: could not load the OpenAPI spec ({e}); using only "
+                  f"data/flexera_api_permissions.json for Flexera API roles.", file=sys.stderr)
 
     # Get the repository root directory (two levels up from script location)
     repo_root = Path(__file__).resolve().parent.parent.parent
@@ -4134,6 +4535,15 @@ def main():
             _seen_keys.add(_key)
             _deduped.append(_call)
     all_api_calls = _deduped
+
+    for method, path, rule_perms, spec_perms in sorted(PolicyTemplateParser.FLEXERA_OPENAPI_CONFLICTS, key=str):
+        print(f"Warning: OpenAPI spec and data/flexera_api_permissions.json disagree for {method} {path}: "
+              f"spec requires {list(spec_perms)}, rules say {list(rule_perms) if isinstance(rule_perms, tuple) else rule_perms}. "
+              f"The spec was used.", file=sys.stderr)
+
+    for method, path, rule_perms, spec_perms in sorted(PolicyTemplateParser.FLEXERA_OPENAPI_OVERRIDES):
+        print(f"Note: keeping data/flexera_api_permissions.json over the OpenAPI spec for {method} {path}: "
+              f"rules say {list(rule_perms)}, spec requires {list(spec_perms)}.")
 
     print(f"\nProcessed {processed_count} policies successfully, {error_count} errors")
     print(f"Extracted {len(all_api_calls)} unique API call rows (after deduplication)")

@@ -12,6 +12,7 @@ require 'uri'
 require 'yaml'
 require 'open-uri'
 require 'json'
+require 'net/http'
 
 ###############################################################################
 # Required External Files
@@ -380,7 +381,16 @@ changed_pt_files.each do |file|
 
   # Preread file to avoid reading it multiple times for each method
   file_parsed = PolicyParser.new
-  file_parsed.parse(file)
+  begin
+    file_parsed.parse(file)
+  rescue SyntaxError, StandardError => e
+    # The header is parsed as Ruby; a syntax error there would otherwise crash Danger with an unreadable message.
+    # Report the Flexera Policy API result instead, since it explains the problem in context.
+    api_result = policy_syntax_error?(file)
+    failures << (api_result || "Unable to parse the policy template header:\n\n```text\n#{e.message.lines.first(15).join.strip}\n```")
+    emit_results(file, failures, warnings, messages)
+    next
+  end
   file_text = File.read(file)
   file_lines = File.readlines(file)
   file_diff = git.diff_for_file(file)
@@ -407,8 +417,8 @@ changed_pt_files.each do |file|
   # Raise error if policy template and changelog do not have matching version numbers
   test = policy_changelog_mismatch?(file, file_parsed); failures << test if test
 
-  # Run policy through fpt testing. Only raise error if there is a syntax error.
-  test = policy_fpt_syntax_error?(file); failures << test if test
+  # Check policy template syntax using the Flexera Policy API. Only raise error if there is a syntax error.
+  test = policy_syntax_error?(file); failures << test if test
 
   # Don't run remaining tests against deprecated policy templates
   unless policy_deprecated?(file, file_parsed)
@@ -616,8 +626,8 @@ changed_meta_pt_files.each do |file|
   failures = []
   messages = []
 
-  # Run policy template through fpt testing. Only raise error if there is a syntax error.
-  test = policy_fpt_syntax_error?(file, "meta"); failures << test if test
+  # Check meta policy template syntax using the Flexera Policy API. Only raise error if there is a syntax error.
+  test = policy_syntax_error?(file, "meta"); failures << test if test
 
   # Output final list of failures and warnings
   emit_results(file, failures, warnings, messages)

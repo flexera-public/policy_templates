@@ -25,7 +25,7 @@ This directory contains auto-generated files listing all API calls made by polic
 | `endpoint` | string | Base URL or host of the API endpoint |
 | `operation` | string | API operation or path |
 | `field` | string | Specific field or resource being accessed |
-| `permission` | string | IAM permission required to make this call |
+| `permission` | string | IAM permission required to make this call. For Flexera API calls this is instead the name of the Flexera IAM role needed to make the call (see `data/flexera/iam_roles.json`), or a comma-separated list of roles when no single role is enough (for example `billing_center_admin, iam_admin`), or null if the call needs no Flexera role (for example, unauthenticated calls). The FlexNet Manager SOAP API reports `Web Service`, a FlexNet Manager role that is not part of `iam_roles.json` |
 
 **Example:**
 

@@ -32,9 +32,10 @@ For administrators [creating and managing credentials](https://docs.flexera.com/
 
 - [**Flexera Credential**](https://docs.flexera.com/flexera-one/automation/automation-administration/managing-credentials-for-policy-access-to-external-systems/provider-specific-credentials#flexera) (*provider=flexera*) which has the following roles:
   - `policy_viewer`
+  - `policy_publisher`
   - `policy_manager`*
 
-  \* Only required for taking action (terminating applied policies and resolving incidents); the policy will still function in a read-only capacity without these permissions.
+  \* Only required for taking action (terminating applied policies or resolving incidents); the policy will still function in a read-only capacity without these permissions.
 
 The [Provider-Specific Credentials](https://docs.flexera.com/flexera-one/automation/automation-administration/managing-credentials-for-policy-access-to-external-systems/provider-specific-credentials) page in the docs has detailed instructions for setting up Credentials for the most common providers.
 

@@ -29,7 +29,6 @@ This Policy Template uses [Credentials](https://docs.flexera.com/flexera-one/aut
 - [**Spot Credential**](https://docs.flexera.com/flexera-one/automation/automation-administration/managing-credentials-for-policy-access-to-external-systems/provider-specific-credentials#spot) (*provider=spotinst*) created within a Spot organization that has the Spot Eco product.
 
 - [**Flexera Credential**](https://docs.flexera.com/flexera-one/automation/automation-administration/managing-credentials-for-policy-access-to-external-systems/provider-specific-credentials#flexera) (*provider=flexera*) which has the following roles:
-  - `observer`
   - `rule_based_dimensions_manager`
   - `policy_viewer`
 

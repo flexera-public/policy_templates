@@ -26,9 +26,9 @@ This Policy Template uses [Credentials](https://docs.flexera.com/flexera-one/aut
 ### Credential configuration
 
 - [**Flexera Credential**](https://docs.flexera.com/flexera-one/automation/automation-administration/managing-credentials-for-policy-access-to-external-systems/provider-specific-credentials#flexera) (*provider=flexera*) which has the following roles:
-  - `billing_center_viewer`
-  - `enterprise_manager`
   - `policy_viewer`
+  - `billing_center_admin`
+  - `iam_admin`
 
 The [Provider-Specific Credentials](https://docs.flexera.com/flexera-one/automation/automation-administration/managing-credentials-for-policy-access-to-external-systems/provider-specific-credentials) page in the docs has detailed instructions for setting up Credentials for the most common providers.
 
