@@ -235,6 +235,7 @@ end
 # The service account needs the policy_designer role (governance:policy_template:compile permission).
 POLICY_VALIDATE_RETRY_CODES = ['429', '500', '502', '503', '504'].freeze
 POLICY_VALIDATE_MAX_ATTEMPTS = 3
+POLICY_VALIDATE_MAX_ERRORS_SHOWN = 10
 POLICY_FLEXERA_TOKEN_CACHE = {}
 
 # Return a service account access token, requesting a new one when none is cached or it is about to expire.
@@ -250,7 +251,10 @@ def policy_flexera_access_token(zone)
     "client_secret" => ENV["FLEXERA_SERVICE_ACCOUNT_CLIENT_SECRET"]
   )
 
-  raise "Flexera login returned HTTP #{response.code}: #{response.body.to_s[0, 300]}" unless response.code == "200"
+  unless response.code == "200"
+    message = (JSON.parse(response.body.to_s)["message"] rescue response.body.to_s[0, 200])
+    raise "Flexera login failed with HTTP #{response.code} (#{message}). Check the FLEXERA_SERVICE_ACCOUNT_CLIENT_ID and FLEXERA_SERVICE_ACCOUNT_CLIENT_SECRET secrets and the FLEXERA_ZONE variable."
+  end
 
   token = JSON.parse(response.body)
   POLICY_FLEXERA_TOKEN_CACHE[:token] = token["access_token"]
@@ -285,16 +289,41 @@ def policy_flexera_validate(file)
   { status: response.code, body: body }
 end
 
+### Clean up the list of compilation errors returned by the Flexera Policy API.
+# The API often reports one mistake several times or as a chain of follow-on errors, so this removes
+# exact duplicates and the follow-on errors that add no information, and sorts the rest by line number.
+def policy_clean_compile_errors(errors)
+  errors = errors.uniq { |e| [e["origin"], e["problem"], e["summary"]] }
+  line_of = lambda { |e| e["origin"].to_s[/line: (\d+)/, 1].to_i }
+
+  errors = errors.reject do |error|
+    line = line_of.call(error)
+    case error["problem"]
+    when "Missing datasource fields", "Request missing host"
+      # Reported alongside an invalid run_script on the following line
+      errors.any? { |o| o["problem"] == "Invalid field value" && line_of.call(o) == line + 1 }
+    when "Declaration is missing a required field"
+      # A script whose code is invalid JavaScript is also reported as having no code
+      error["summary"].to_s.include?("'code' field") && errors.any? { |o| o["problem"] == "Invalid JavaScript" && (line_of.call(o) - line).between?(0, 5) }
+    else
+      false
+    end
+  end
+
+  errors.each_with_index.sort_by { |e, i| [line_of.call(e), i] }.map(&:first)
+end
+
 ### Format a single compilation error returned by the Flexera Policy API as readable Markdown.
 # Ruby syntax errors in the template header arrive as one long cascading message; only the first
 # flagged line is shown (the rest is usually caused by it), along with a few lines of context.
-def policy_format_compile_error(error, index, total)
+def policy_format_compile_error(error, index, total, source_lines = [])
   summary = error["summary"].to_s
   line = error["origin"].to_s[/line: (\d+)/, 1]
   title = "**Error #{index} of #{total}: #{error['problem']}#{line ? " (line #{line})" : ''}**"
   body = []
 
   snippet_match = summary.match(/\A(?:An error ocurred on line \d+, the error was ')?(?:SyntaxError: )?[^\n]*syntax errors? found:?\n(.*?)'?\.?\z/m)
+  js_match = summary.match(/\AField 'code' contains invalid JavaScript with the following error\(s\):\n(.*)\z/m)
 
   if snippet_match
     snippet = snippet_match[1].split("\n")
@@ -304,16 +333,37 @@ def policy_format_compile_error(error, index, total)
       before = snippet[0...first].select { |l| l.match?(/^\s*\d+ \|/) }.last(2)
       carets = snippet[(first + 1)..-1].take_while { |l| l.match?(/^\s+\|\s+\^/) }
       flagged = snippet[(first + 1)..-1].count { |l| l.start_with?(">") }
-      shown = before + [snippet[first]] + carets
-      body << "```text\n#{shown.join("\n")}\n```"
+      body << "```text\n#{(before + [snippet[first]] + carets).join("\n")}\n```"
       body << "#{flagged == 1 ? '1 more line was' : "#{flagged} more lines were"} flagged after this one; most likely caused by the error above." if flagged > 0
     else
       body << "```text\n#{snippet.join("\n").strip}\n```"
+    end
+  elsif js_match
+    # Line numbers are relative to the whole template file
+    js_errors = js_match[1].split("\n").map { |l| l.sub(/\A[^:\s]+\.pt: /, "").strip }.reject(&:empty?).uniq
+    first_error = js_errors.first.to_s.match(/\ALine (\d+):(\d+) (.*)\z/)
+    body << "The JavaScript in this script block is invalid. The first problem is most likely the cause of the others."
+
+    if first_error && source_lines[first_error[1].to_i - 1]
+      number = first_error[1]
+      source = source_lines[first_error[1].to_i - 1].chomp
+      body << "```text\n#{number} | #{source}\n#{' ' * number.size} | #{' ' * (first_error[2].to_i - 1)}^ #{first_error[3]}\n```"
+      js_errors.shift
+    end
+
+    unless js_errors.empty?
+      body << "Other JavaScript errors reported:" if first_error
+      body << "```text\n#{js_errors.first(8).join("\n")}\n```"
+      body << "#{js_errors.size - 8} more JavaScript errors not shown." if js_errors.size > 8
     end
   elsif summary.include?("\n")
     body << "```text\n#{summary.strip}\n```"
   else
     body << summary unless summary.empty?
+    # A nil in an argument list means a referenced script or datasource does not exist
+    if error["problem"] == "Invalid field value" && summary.match?(/actually '\[[^\]]*\bnil\b/)
+      body << "A `nil` in this list usually means a script (`$js_...`) or datasource (`$ds_...`) referenced here is not declared. Check the spelling of each reference."
+    end
   end
 
   body << "**Resolution:** #{error['resolution']}" unless error["resolution"].to_s.empty?
@@ -337,16 +387,18 @@ def policy_syntax_error?(file, meta_policy = "child")
   begin
     result = policy_flexera_validate(file)
   rescue StandardError => e
-    return "Unable to check policy template syntax with the Flexera Policy API: #{e.message}"
+    return "Unable to check policy template syntax with the Flexera Policy API.\n\n#{e.message}"
   end
 
   case result[:status]
   when "200"
     return false
   when "422"
-    errors = result[:body]["errors"] || []
-    details = errors.each_with_index.map { |error, index| policy_format_compile_error(error, index + 1, errors.size) }
+    errors = policy_clean_compile_errors(result[:body]["errors"] || [])
+    shown_errors = errors.first(POLICY_VALIDATE_MAX_ERRORS_SHOWN)
+    details = shown_errors.each_with_index.map { |error, index| policy_format_compile_error(error, index + 1, errors.size, File.readlines(file)) }
     details = ["`#{result[:body]['message']}`"] if details.empty?
+    details << "#{errors.size - shown_errors.size} more errors not shown. Fix the errors above and push again." if errors.size > shown_errors.size
     count = errors.size == 1 ? "1 syntax error" : "#{errors.size} syntax errors"
 
     if meta_policy == "meta"
@@ -355,7 +407,10 @@ def policy_syntax_error?(file, meta_policy = "child")
       "The Flexera Policy API found #{count} in this policy template.\n\n#{details.join("\n\n")}"
     end
   else
-    "Unable to check policy template syntax: Flexera Policy API returned HTTP #{result[:status]} #{result[:body]['message']}".strip
+    message = "Unable to check policy template syntax: the Flexera Policy API returned HTTP #{result[:status]}"
+    message += "\n\n```text\n#{result[:body]['message']}\n```" unless result[:body]["message"].to_s.empty?
+    message += "\n\nThe service account needs the `policy_designer` role in the org and project set by FLEXERA_ORG_ID and FLEXERA_PROJECT_ID." if %w[401 403].include?(result[:status])
+    message
   end
 end
 
