@@ -25,6 +25,7 @@ import csv
 import json
 import argparse
 import urllib.parse
+import urllib.request
 from pathlib import Path
 
 
@@ -54,16 +55,95 @@ def _load_data_file(filename):
 _FLEXERA_IAM_ROLES_FILE = _TOOL_DIR.parent.parent / 'data' / 'flexera' / 'iam_roles.json'
 
 
+# Public Flexera One OpenAPI spec. Where it lists the permissions an operation requires, it is
+# treated as the source of truth for Flexera API calls (data/flexera_api_permissions.json is the
+# fallback for operations the spec does not cover or does not annotate).
+OPENAPI_SPEC_URL = 'https://raw.githubusercontent.com/flexera-public/unified-openapi/refs/heads/main/openapi3.json'
+
+_OPENAPI_SCOPES_RE = re.compile(r'\*\*Required security scopes for [^*]+\*\*:\n((?:[ \t]*\* .*(?:\n|$))+)')
+_OPENAPI_METHODS = ('get', 'post', 'put', 'patch', 'delete')
+
+
+def load_flexera_openapi_operations(source, timeout=60):
+    """Load the Flexera OpenAPI spec (a URL or local file path) into a list of operations.
+
+    Each operation is {'method', 'path', 'regex', 'placeholders', 'permissions'}. `permissions` holds
+    the IAM permissions in the operation's "Required security scopes" description (all of them are
+    required; the generic `common:*` scopes are ignored) and is empty when the spec does not say.
+    Operations are sorted so that paths with fewer {placeholders} are matched first, which keeps
+    `/costs/export` from being swallowed by `/costs/{id}`.
+    """
+    if re.match(r'https?://', source):
+        with urllib.request.urlopen(source, timeout=timeout) as response:
+            spec = json.load(response)
+    else:
+        with open(source) as f:
+            spec = json.load(f)
+
+    operations = []
+    for path, path_item in spec.get('paths', {}).items():
+        regex = re.compile('^' + re.sub(r'\\\{[^}]+\\\}', '[^/]+', re.escape(path.rstrip('/'))) + '/?$')
+        for method, operation in path_item.items():
+            if method not in _OPENAPI_METHODS:
+                continue
+            scopes = _OPENAPI_SCOPES_RE.search(operation.get('description') or '')
+            permissions = []
+            if scopes:
+                first_scope = scopes.group(1).strip().split('\n')[0]
+                for scope in re.sub(r'^\s*\*\s*|`', '', first_scope).split('+'):
+                    if scope.strip() and not scope.startswith('common:'):
+                        permissions.append(scope.strip())
+            operations.append({
+                'method': method.upper(),
+                'path': path,
+                'regex': regex,
+                'placeholders': path.count('{'),
+                'permissions': sorted(set(permissions)),
+            })
+    operations.sort(key=lambda op: op['placeholders'])
+    return operations
+
+
+def _load_flexera_iam_roles():
+    """Return {role name: set of permissions} from data/flexera/iam_roles.json."""
+    with open(_FLEXERA_IAM_ROLES_FILE) as f:
+        return {r['name']: set(r.get('permissions', [])) for r in json.load(f)}
+
+
+def _least_privileged_roles(required, roles):
+    """Return the role, or comma-separated pair of roles, granting `required` with the fewest permissions.
+
+    Candidates are compared by the number of distinct permissions they grant in total, then by
+    role count, then by name. Returns None if no single role or pair of roles covers `required`.
+    """
+    # Only roles that hold at least one required permission can contribute to a solution.
+    relevant = {name: perms for name, perms in roles.items() if perms & required}
+    best = None
+    names = sorted(relevant)
+    for i, a in enumerate(names):
+        if required <= relevant[a]:
+            key = (len(relevant[a]), 1, a)
+            best = min(best, key) if best else key
+        for b in names[i + 1:]:
+            if required <= relevant[a] | relevant[b]:
+                key = (len(relevant[a] | relevant[b]), 2, f"{a}, {b}")
+                best = min(best, key) if best else key
+    return best[2] if best else None
+
+
 def _load_flexera_api_role_rules():
     """Compile data/flexera_api_permissions.json into rules that resolve to a Flexera IAM role.
 
     Each rule's required permissions are resolved against data/flexera/iam_roles.json to the
-    role with the fewest permissions that holds all of them, unless the rule pins a role.
+    role (or, when no single role holds all of them, the pair of roles) that grants the fewest
+    distinct permissions overall, unless the rule pins a role. A pair is reported as a
+    comma-separated, alphabetically sorted string such as "billing_center_admin, iam_admin".
+    A rule with a truthy `spec_override` keeps its own permissions even where the OpenAPI spec
+    lists different ones; the value should explain why.
     Raises ValueError if a rule references an unknown permission or a pinned role that does not
     hold the required permissions, so stale data fails loudly instead of producing wrong output.
     """
-    with open(_FLEXERA_IAM_ROLES_FILE) as f:
-        roles = {r['name']: set(r.get('permissions', [])) for r in json.load(f)}
+    roles = _load_flexera_iam_roles()
 
     compiled = []
     for rule in _load_data_file('flexera_api_permissions.json')['rules']:
@@ -78,13 +158,12 @@ def _load_flexera_api_role_rules():
                 raise ValueError(f"Role '{pinned}' does not grant {sorted(required)} (rule path {rule['path']})")
             role = pinned
         else:
-            candidates = sorted((len(perms), name) for name, perms in roles.items() if required <= perms)
-            if not candidates:
-                raise ValueError(f"No Flexera role grants {sorted(required)} (rule path {rule['path']})")
-            role = candidates[0][1]
+            role = _least_privileged_roles(required, roles)
+            if not role:
+                raise ValueError(f"No Flexera role or pair of roles grants {sorted(required)} (rule path {rule['path']})")
         methods = rule['method']
         methods = [methods] if isinstance(methods, str) else methods
-        compiled.append((set(m.upper() for m in methods), re.compile(rule['path']), role, sorted(required)))
+        compiled.append((set(m.upper() for m in methods), re.compile(rule['path']), role, sorted(required), bool(rule.get('spec_override'))))
     return compiled
 
 
@@ -192,6 +271,13 @@ class PolicyTemplateParser:
 
     # Compiled from data/flexera_api_permissions.json and data/flexera/iam_roles.json
     FLEXERA_ROLE_RULES = _load_flexera_api_role_rules()
+    FLEXERA_IAM_ROLES = _load_flexera_iam_roles()
+    # Set by main() via load_flexera_openapi_operations(); empty means "rules file only"
+    FLEXERA_OPENAPI_OPS = []
+    # Calls where the OpenAPI spec and the rules file disagree on required permissions
+    FLEXERA_OPENAPI_CONFLICTS = set()
+    # Calls where a `spec_override` rule deliberately differs from the OpenAPI spec
+    FLEXERA_OPENAPI_OVERRIDES = set()
 
     # ----- GCP constants -----
 
@@ -1964,9 +2050,34 @@ class PolicyTemplateParser:
         host, path = match.group(1), match.group(2) or '/'
         if host not in self.FLEXERA_API_HOSTS and not self.FLEXERA_OTHER_HOSTS_RE.match(host):
             return None
-        for methods, path_re, role, _permissions in self.FLEXERA_ROLE_RULES:
-            if (method or '').upper() in methods and path_re.search(path):
-                return role
+        method = (method or '').upper()
+        rule = next(((role, perms, override) for methods, path_re, role, perms, override in self.FLEXERA_ROLE_RULES
+                     if method in methods and path_re.search(path)), None)
+        spec_op = self._openapi_operation(method, path)
+        if not spec_op or not spec_op['permissions']:
+            return rule[0] if rule else None
+        if rule and rule[2]:
+            if set(rule[1]) != set(spec_op['permissions']):
+                self.FLEXERA_OPENAPI_OVERRIDES.add((method, spec_op['path'], tuple(sorted(rule[1])), tuple(spec_op['permissions'])))
+            return rule[0]
+
+        required = set(spec_op['permissions'])
+        if rule and rule[1] and set(rule[1]) != required:
+            self.FLEXERA_OPENAPI_CONFLICTS.add((method, spec_op['path'], tuple(sorted(rule[1])), tuple(sorted(required))))
+        # Keep the rule's pinned role when it is a role that satisfies what the spec requires
+        if rule and rule[0] in self.FLEXERA_IAM_ROLES and required <= self.FLEXERA_IAM_ROLES[rule[0]]:
+            return rule[0]
+        role = _least_privileged_roles(required, self.FLEXERA_IAM_ROLES)
+        if role is None:
+            self.FLEXERA_OPENAPI_CONFLICTS.add((method, spec_op['path'], 'no role grants', tuple(sorted(required))))
+            return rule[0] if rule else None
+        return role
+
+    def _openapi_operation(self, method, path):
+        """Return the OpenAPI spec operation for a Flexera API method and path, or None."""
+        for op in self.FLEXERA_OPENAPI_OPS:
+            if op['method'] == method and op['regex'].match(path):
+                return op
         return None
 
     def _aws_service_from_host(self, host):
@@ -3222,12 +3333,12 @@ class PolicyTemplateParser:
 
     def _prefer_role_matching_calls(self, methods, paths):
         """Pair every method with every candidate path, keeping only the pairs that match a
-        Flexera role rule when any do (otherwise just the first method and path)."""
+        Flexera role rule (or, failing that, an OpenAPI spec operation) when any do (otherwise just the first method and path)."""
         pairs = [(m, p) for m in methods for p in paths]
         matching = [
             (m, p) for m, p in pairs
-            if any(m.upper() in ms and rx.search(p) for ms, rx, _role, _perms in self.FLEXERA_ROLE_RULES)
-        ]
+            if any(m.upper() in ms and rx.search(p) for ms, rx, _role, _perms, _override in self.FLEXERA_ROLE_RULES)
+        ] or [(m, p) for m, p in pairs if self._openapi_operation(m.upper(), p)]
         return matching or pairs[:1]
 
     def _resolve_iterate_field_from_script(self, datasource_body, field):
@@ -4316,7 +4427,30 @@ def main():
         default=False,
         help='Print per-policy progress and warning details.'
     )
+    parser.add_argument(
+        '--openapi-spec',
+        metavar='URL_OR_FILE',
+        default=OPENAPI_SPEC_URL,
+        help='Flexera OpenAPI spec used as the source of truth for Flexera API permissions '
+             '(default: %(default)s).'
+    )
+    parser.add_argument(
+        '--no-openapi',
+        action='store_true',
+        default=False,
+        help='Do not load the OpenAPI spec; use only data/flexera_api_permissions.json.'
+    )
     args = parser.parse_args()
+
+    if not args.no_openapi:
+        try:
+            PolicyTemplateParser.FLEXERA_OPENAPI_OPS = load_flexera_openapi_operations(args.openapi_spec)
+            annotated = sum(1 for op in PolicyTemplateParser.FLEXERA_OPENAPI_OPS if op['permissions'])
+            print(f"Loaded {len(PolicyTemplateParser.FLEXERA_OPENAPI_OPS)} OpenAPI operations "
+                  f"({annotated} with required permissions) from {args.openapi_spec}")
+        except Exception as e:
+            print(f"Warning: could not load the OpenAPI spec ({e}); using only "
+                  f"data/flexera_api_permissions.json for Flexera API roles.", file=sys.stderr)
 
     # Get the repository root directory (two levels up from script location)
     repo_root = Path(__file__).resolve().parent.parent.parent
@@ -4401,6 +4535,15 @@ def main():
             _seen_keys.add(_key)
             _deduped.append(_call)
     all_api_calls = _deduped
+
+    for method, path, rule_perms, spec_perms in sorted(PolicyTemplateParser.FLEXERA_OPENAPI_CONFLICTS, key=str):
+        print(f"Warning: OpenAPI spec and data/flexera_api_permissions.json disagree for {method} {path}: "
+              f"spec requires {list(spec_perms)}, rules say {list(rule_perms) if isinstance(rule_perms, tuple) else rule_perms}. "
+              f"The spec was used.", file=sys.stderr)
+
+    for method, path, rule_perms, spec_perms in sorted(PolicyTemplateParser.FLEXERA_OPENAPI_OVERRIDES):
+        print(f"Note: keeping data/flexera_api_permissions.json over the OpenAPI spec for {method} {path}: "
+              f"rules say {list(rule_perms)}, spec requires {list(spec_perms)}.")
 
     print(f"\nProcessed {processed_count} policies successfully, {error_count} errors")
     print(f"Extracted {len(all_api_calls)} unique API call rows (after deduplication)")

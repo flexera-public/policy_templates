@@ -30,11 +30,19 @@ python3 tools/policy_api_list_generation/policy_api_list_generator.py
 
 The script will:
 
+1. Download the [Flexera OpenAPI spec](https://raw.githubusercontent.com/flexera-public/unified-openapi/refs/heads/main/openapi3.json) (see [Flexera Roles](#flexera-roles))
 1. Read the active policy list from `data/active_policy_list/active_policy_list.json`
 1. Parse each policy template to extract API calls
 1. Generate output files in `data/policy_api_list/`:
    - `policy_api_list.json` - Complete dataset in JSON format
    - `policy_api_list.csv` - Complete dataset in CSV format
+
+Options:
+
+- `--output-dir DIR` - Write the output files to `DIR` instead of `data/policy_api_list/`.
+- `--verbose`, `-v` - Print per-policy progress and warning details.
+- `--openapi-spec URL_OR_FILE` - Use a different copy of the Flexera OpenAPI spec (a URL or local file).
+- `--no-openapi` - Do not load the OpenAPI spec; use only `data/flexera_api_permissions.json`.
 
 ## Output Format
 
@@ -147,7 +155,9 @@ The script loads several lookup tables from JSON files in the `data/` subdirecto
 
 For Flexera API calls, the `permission` field contains the name of the Flexera IAM role needed to make the call rather than a permission. This helps determine which roles to assign to a service account and keeps policy template READMEs accurate.
 
-Each rule in `data/flexera_api_permissions.json` lists the required `permissions`. The script resolves them against the role definitions in [`data/flexera/iam_roles.json`](../../data/flexera/README.md) and selects the role with the fewest permissions that grants all of them. A rule can set `role` to pin a specific role when the least-privileged match is not the sensible choice; the script fails with an error if a pinned role does not grant the listed permissions, or if no role grants them.
+Each rule in `data/flexera_api_permissions.json` lists the required `permissions`. The script resolves them against the role definitions in [`data/flexera/iam_roles.json`](../../data/flexera/README.md) and selects the role with the fewest permissions that grants all of them. If no single role grants all of them, or a pair of roles together grants fewer permissions than the smallest single role that does, the pair is reported as a comma-separated string such as `billing_center_admin, iam_admin` (for example, the billing center access rule APIs need both `iam:access_rule:*` and `optima:access_rule:*` permissions). A rule can set `role` to pin a specific role when the least-privileged match is not the sensible choice; the script fails with an error if a pinned role does not grant the listed permissions, or if no role or pair of roles grants them.
+
+The [Flexera OpenAPI spec](https://raw.githubusercontent.com/flexera-public/unified-openapi/refs/heads/main/openapi3.json) is the source of truth where it lists permissions. Its operation descriptions include "Required security scopes" lines; for any call whose method and path match an operation with such a line, those permissions (all of them are required, `common:*` scopes excluded) are resolved to a role instead of the rule's permissions. `data/flexera_api_permissions.json` is the fallback for operations the spec does not cover or does not annotate, which is most of them, and it supplies pinned roles. The spec is also used to resolve runtime-built paths when no rule matches. If the spec cannot be downloaded, the script prints a warning and uses only the rules file. When the two sources disagree, the script prints a warning and uses the spec. A rule can set `spec_override` to a reason string to keep its own permissions instead; the script then only prints a note. The billing upload rules do this because the spec also requires `optima:bill_connect:*`, which only the 207-permission `enterprise_manager` role holds, and this has not been verified against a live org.
 
 A rule with an empty `permissions` list means the call needs no Flexera One IAM role, so its `permission` is null. This is used for unauthenticated calls (the `api.xe-auth.flexeraeng.com` currency conversion API) and for no-op requests. If such a rule also sets `role`, that text is reported as-is. The FlexNet Manager SOAP API (`slo.app.flexera.com`) uses this to report the `Web Service` role, which is a FlexNet Manager role rather than a Flexera One IAM role.
 
@@ -168,6 +178,7 @@ There is an [automated workflow](https://github.com/flexera-public/policy_templa
 
 - Python 3.x
 - No additional dependencies required (uses Python standard library)
+- Network access to download the Flexera OpenAPI spec (optional; without it only the rules file is used)
 
 ## Technical Details
 

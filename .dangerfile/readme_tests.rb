@@ -407,7 +407,8 @@ def flexera_iam_roles
 end
 
 # Returns the IAM permissions needed for a Flexera API call from the API list, using the same rules the
-# generator uses to pick the role. Falls back to all permissions of the derived role if no rule matches.
+# generator uses to pick the role. Falls back to all permissions of the derived role(s) if no rule matches
+# (for example, calls whose permissions come from the OpenAPI spec rather than the rules file).
 def flexera_call_permissions(call)
   @flexera_rules ||= begin
     JSON.parse(File.read('tools/policy_api_list_generation/data/flexera_api_permissions.json'))['rules']
@@ -418,7 +419,7 @@ def flexera_call_permissions(call)
   rule = @flexera_rules.find do |r|
     (Array(r['method']).map(&:upcase) & ['*', call['method'].to_s.upcase]).any? && Regexp.new(r['path']).match?(path)
   end
-  rule ? rule['permissions'] : (flexera_iam_roles[call['permission']] || [])
+  rule ? rule['permissions'] : call['permission'].to_s.split(',').map { |r| flexera_iam_roles[r.strip] || [] }.flatten.uniq
 end
 
 #
@@ -456,8 +457,11 @@ def readme_api_permission_mismatch?(file, file_lines)
   # data/flexera/iam_roles.json are considered; pseudo-roles such as the FlexNet Manager "Web Service"
   # role are not IAM roles and cannot be compared.
   flexera_roles = flexera_iam_roles
-  flexera_calls = policy_calls.select { |c| c['api_service'] == 'Flexera' && flexera_roles.key?(c['permission'].to_s) }
-  derived_flexera = flexera_calls.map { |c| c['permission'] }.uniq.sort
+  # A call that needs several roles reports them as a comma-separated string (e.g. "billing_center_admin, iam_admin").
+  flexera_calls = policy_calls.select do |c|
+    c['api_service'] == 'Flexera' && c['permission'].to_s.split(',').map(&:strip).any? { |r| flexera_roles.key?(r) }
+  end
+  derived_flexera = flexera_calls.map { |c| c['permission'].to_s.split(',').map(&:strip) }.flatten.uniq.sort
   derived_flexera_perms = flexera_calls.map { |c| flexera_call_permissions(c) }.flatten.uniq.sort
 
   return false if derived_aws.empty? && derived_azure.empty? && derived_gcp.empty? && derived_flexera.empty?
@@ -528,9 +532,9 @@ def readme_api_permission_mismatch?(file, file_lines)
 
   # A Flexera role is covered if the README lists it or any role that grants at least all of its permissions
   readme_flexera_perms = readme_flexera_roles.map { |r| flexera_roles[r] || [] }.flatten.uniq
-  flexera_calls.each_with_object({}) { |c, h| h[c['permission']] = flexera_call_permissions(c) }.each do |role, perms|
+  flexera_calls.each_with_object({}) { |c, h| h[c['permission'].to_s.split(',').map { |r| "`#{r.strip}`" }.join(' + ')] = flexera_call_permissions(c) }.each do |role, perms|
     next if (perms - readme_flexera_perms).empty?
-    missing_from_readme << "Flexera role: `#{role}` (or another role granting #{(perms - readme_flexera_perms).map { |p| "`#{p}`" }.join(', ')})"
+    missing_from_readme << "Flexera role: #{role} (or other roles granting #{(perms - readme_flexera_perms).map { |p| "`#{p}`" }.join(', ')})"
   end
 
   # Wildcard permissions (e.g. Microsoft.Insights/*/read) are intentional and
