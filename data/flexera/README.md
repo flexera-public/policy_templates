@@ -15,8 +15,9 @@ This directory contains manually-maintained reference data for the Flexera platf
 | `name` | string | Role identifier used in the Flexera API, e.g. `"billing_center_viewer"` |
 | `category` | string | Grouping category for the role |
 | `displayName` | string | Human-readable role name as shown in the Flexera UI |
+| `permissions` | array of strings | Flexera IAM privileges directly granted by the role, e.g. `"optima:billing_center:index"`. Empty if no permission data is available for the role. |
 
-**Categories:** Automation, Cloud, Data and Analytics, Discovery and Inventory, IT Visibility, Other, Platform Administration, SCA Data Library, Self-service CloudApps, Software Bill Of Materials, Technology Spend
+**Categories:** AI Cost Management, Administer Currency Settings, Application Rationalization (AppRx), Automation, Cloud, Cloud Data and Analytics, Cloud License Management, Compliance Intelligence, Contextual Data, Data and Analytics, Data and Analytics in Optima Instance, Discovery and Inventory, Flexera One ITAM Pro, Flexera One ITAM Pro Management, Flexera One SaaS Management, IT Assets, IT Visibility, Internal Administration, Other, Platform, Platform Administration, Plugins, Procurement Center, Recommendations Hub, SCA Data Library, Self-service CloudApps, Software Bill Of Materials, Sustainability Data and Analytics, Technology Spend, Users, Workflow Automation
 
 **Example:**
 
@@ -25,12 +26,20 @@ This directory contains manually-maintained reference data for the Flexera platf
   {
     "name": "billing_center_viewer",
     "category": "Cloud",
-    "displayName": "Billing Center Viewer"
+    "displayName": "View cloud costs",
+    "permissions": [
+      "optima:billing_center:index",
+      "optima:billing_center:show"
+    ]
   },
   {
     "name": "policy_manager",
     "category": "Automation",
-    "displayName": "Policy Manager"
+    "displayName": "Policy Manager",
+    "permissions": [
+      "cred:credential:index",
+      "cred:credential:show"
+    ]
   }
 ]
 ```
