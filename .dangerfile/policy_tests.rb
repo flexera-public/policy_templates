@@ -285,6 +285,41 @@ def policy_flexera_validate(file)
   { status: response.code, body: body }
 end
 
+### Format a single compilation error returned by the Flexera Policy API as readable Markdown.
+# Ruby syntax errors in the template header arrive as one long cascading message; only the first
+# flagged line is shown (the rest is usually caused by it), along with a few lines of context.
+def policy_format_compile_error(error, index, total)
+  summary = error["summary"].to_s
+  line = error["origin"].to_s[/line: (\d+)/, 1]
+  title = "**Error #{index} of #{total}: #{error['problem']}#{line ? " (line #{line})" : ''}**"
+  body = []
+
+  snippet_match = summary.match(/\A(?:An error ocurred on line \d+, the error was ')?(?:SyntaxError: )?[^\n]*syntax errors? found:?\n(.*?)'?\.?\z/m)
+
+  if snippet_match
+    snippet = snippet_match[1].split("\n")
+    first = snippet.index { |l| l.start_with?(">") }
+
+    if first
+      before = snippet[0...first].select { |l| l.match?(/^\s*\d+ \|/) }.last(2)
+      carets = snippet[(first + 1)..-1].take_while { |l| l.match?(/^\s+\|\s+\^/) }
+      flagged = snippet[(first + 1)..-1].count { |l| l.start_with?(">") }
+      shown = before + [snippet[first]] + carets
+      body << "```text\n#{shown.join("\n")}\n```"
+      body << "#{flagged == 1 ? '1 more line was' : "#{flagged} more lines were"} flagged after this one; most likely caused by the error above." if flagged > 0
+    else
+      body << "```text\n#{snippet.join("\n").strip}\n```"
+    end
+  elsif summary.include?("\n")
+    body << "```text\n#{summary.strip}\n```"
+  else
+    body << summary unless summary.empty?
+  end
+
+  body << "**Resolution:** #{error['resolution']}" unless error["resolution"].to_s.empty?
+  "#{title}\n\n#{body.join("\n\n")}"
+end
+
 ### Policy syntax error test
 # Return false if no syntax errors are found using the Flexera Policy API.
 def policy_syntax_error?(file, meta_policy = "child")
@@ -310,17 +345,14 @@ def policy_syntax_error?(file, meta_policy = "child")
     return false
   when "422"
     errors = result[:body]["errors"] || []
-    details = errors.map do |error|
-      "  origin: #{error['origin']}\n  problem: #{error['problem']}\n  summary: #{error['summary']}\n  resolution: #{error['resolution']}"
-    end
-    details = ["  #{result[:body]['message']}"] if details.empty?
-    count = "#{errors.size} syntax error#{errors.size == 1 ? '' : 's'} found:"
-    details = "#{count}\n#{details.join("\n\n")}"
+    details = errors.each_with_index.map { |error, index| policy_format_compile_error(error, index + 1, errors.size) }
+    details = ["`#{result[:body]['message']}`"] if details.empty?
+    count = errors.size == 1 ? "1 syntax error" : "#{errors.size} syntax errors"
 
     if meta_policy == "meta"
-      "Syntax errors detected in meta policy. Please fix the issues in the child policy or in the meta policy generation tools that are causing these errors:\n\n#{details}".strip
+      "The Flexera Policy API found #{count} in this meta policy template. Please fix the issues in the child policy or in the meta policy generation tools that are causing these errors.\n\n#{details.join("\n\n")}"
     else
-      "Syntax errors detected in policy:\n\n#{details}".strip
+      "The Flexera Policy API found #{count} in this policy template.\n\n#{details.join("\n\n")}"
     end
   else
     "Unable to check policy template syntax: Flexera Policy API returned HTTP #{result[:status]} #{result[:body]['message']}".strip

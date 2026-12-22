@@ -381,7 +381,16 @@ changed_pt_files.each do |file|
 
   # Preread file to avoid reading it multiple times for each method
   file_parsed = PolicyParser.new
-  file_parsed.parse(file)
+  begin
+    file_parsed.parse(file)
+  rescue SyntaxError, StandardError => e
+    # The header is parsed as Ruby; a syntax error there would otherwise crash Danger with an unreadable message.
+    # Report the Flexera Policy API result instead, since it explains the problem in context.
+    api_result = policy_syntax_error?(file)
+    failures << (api_result || "Unable to parse the policy template header:\n\n```text\n#{e.message.lines.first(15).join.strip}\n```")
+    emit_results(file, failures, warnings, messages)
+    next
+  end
   file_text = File.read(file)
   file_lines = File.readlines(file)
   file_diff = git.diff_for_file(file)
