@@ -12,6 +12,7 @@ require 'uri'
 require 'yaml'
 require 'open-uri'
 require 'json'
+require 'net/http'
 
 ###############################################################################
 # Required External Files
@@ -407,8 +408,8 @@ changed_pt_files.each do |file|
   # Raise error if policy template and changelog do not have matching version numbers
   test = policy_changelog_mismatch?(file, file_parsed); failures << test if test
 
-  # Run policy through fpt testing. Only raise error if there is a syntax error.
-  test = policy_fpt_syntax_error?(file); failures << test if test
+  # Check policy template syntax using the Flexera Policy API. Only raise error if there is a syntax error.
+  test = policy_syntax_error?(file); failures << test if test
 
   # Don't run remaining tests against deprecated policy templates
   unless policy_deprecated?(file, file_parsed)
@@ -616,8 +617,8 @@ changed_meta_pt_files.each do |file|
   failures = []
   messages = []
 
-  # Run policy template through fpt testing. Only raise error if there is a syntax error.
-  test = policy_fpt_syntax_error?(file, "meta"); failures << test if test
+  # Check meta policy template syntax using the Flexera Policy API. Only raise error if there is a syntax error.
+  test = policy_syntax_error?(file, "meta"); failures << test if test
 
   # Output final list of failures and warnings
   emit_results(file, failures, warnings, messages)

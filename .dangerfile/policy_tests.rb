@@ -226,23 +226,105 @@ def policy_unmodified_changelog?(file, changed_changelog_files)
   fail_message.empty? ? false : fail_message.strip
 end
 
-### Policy syntax error test
-# Return false if no syntax errors are found using fpt.
-def policy_fpt_syntax_error?(file, meta_policy = "child")
-  puts Time.now.strftime("%H:%M:%S.%L") + " *** Testing Policy Template file for syntax errors with fpt..."
+### Flexera Policy Template validation helpers
+# Syntax checking is done with the Flexera Policy API (Policy Template validate) using a service account.
+# Required environment variables:
+#   FLEXERA_SERVICE_ACCOUNT_CLIENT_ID, FLEXERA_SERVICE_ACCOUNT_CLIENT_SECRET - service account credentials
+#   FLEXERA_ORG_ID, FLEXERA_PROJECT_ID - org and project the template is validated against
+# Optional: FLEXERA_ZONE - Flexera zone: com (default), eu, or au
+# The service account needs the policy_designer role (governance:policy_template:compile permission).
+POLICY_VALIDATE_RETRY_CODES = ['429', '500', '502', '503', '504'].freeze
+POLICY_VALIDATE_MAX_ATTEMPTS = 3
+POLICY_FLEXERA_TOKEN_CACHE = {}
 
-  fail_message = ""
-  fpt = `[ -x ./fpt ] && ./fpt check #{file} | grep -v Checking`
-
-  if !fpt.empty?
-    if meta_policy == "meta"
-      fail_message = "fpt has detected errors in meta policy. Please fix the issues in the child policy or in the meta policy generation tools that are causing these errors:\n\n#{fpt}"
-    else
-      fail_message = "fpt has detected errors in policy:\n\n#{fpt}"
-    end
+# Return a service account access token, requesting a new one when none is cached or it is about to expire.
+def policy_flexera_access_token(zone)
+  if POLICY_FLEXERA_TOKEN_CACHE[:token] && POLICY_FLEXERA_TOKEN_CACHE[:expires_at] > Time.now + 60
+    return POLICY_FLEXERA_TOKEN_CACHE[:token]
   end
 
-  fail_message.empty? ? false : fail_message.strip
+  response = Net::HTTP.post_form(
+    URI("https://login.flexera.#{zone}/oidc/token"),
+    "grant_type" => "client_credentials",
+    "client_id" => ENV["FLEXERA_SERVICE_ACCOUNT_CLIENT_ID"],
+    "client_secret" => ENV["FLEXERA_SERVICE_ACCOUNT_CLIENT_SECRET"]
+  )
+
+  raise "Flexera login returned HTTP #{response.code}: #{response.body.to_s[0, 300]}" unless response.code == "200"
+
+  token = JSON.parse(response.body)
+  POLICY_FLEXERA_TOKEN_CACHE[:token] = token["access_token"]
+  POLICY_FLEXERA_TOKEN_CACHE[:expires_at] = Time.now + (token["expires_in"] || 3600).to_i
+  POLICY_FLEXERA_TOKEN_CACHE[:token]
+end
+
+# Validate a policy template with the Flexera Policy API. Returns a hash with :status (HTTP code) and :body (parsed JSON).
+def policy_flexera_validate(file)
+  zone = ENV["FLEXERA_ZONE"].to_s.empty? ? "com" : ENV["FLEXERA_ZONE"]
+  uri = URI("https://api.flexera.#{zone}/policy/v1/orgs/#{ENV['FLEXERA_ORG_ID']}/projects/#{ENV['FLEXERA_PROJECT_ID']}/policy-templates/validate")
+  payload = { "filename" => File.basename(file), "source" => File.read(file) }.to_json
+  response = nil
+
+  POLICY_VALIDATE_MAX_ATTEMPTS.times do |attempt|
+    request = Net::HTTP::Post.new(uri)
+    request["Authorization"] = "Bearer #{policy_flexera_access_token(zone)}"
+    request["Content-Type"] = "application/json"
+    request.body = payload
+
+    response = Net::HTTP.start(uri.host, uri.port, use_ssl: true) { |http| http.request(request) }
+    break unless POLICY_VALIDATE_RETRY_CODES.include?(response.code)
+    sleep(2 * (attempt + 1)) if attempt < POLICY_VALIDATE_MAX_ATTEMPTS - 1
+  end
+
+  body = begin
+    JSON.parse(response.body.to_s)
+  rescue JSON::ParserError
+    {}
+  end
+
+  { status: response.code, body: body }
+end
+
+### Policy syntax error test
+# Return false if no syntax errors are found using the Flexera Policy API.
+def policy_syntax_error?(file, meta_policy = "child")
+  puts Time.now.strftime("%H:%M:%S.%L") + " *** Testing Policy Template file for syntax errors with the Flexera Policy API..."
+
+  required_env = %w[FLEXERA_SERVICE_ACCOUNT_CLIENT_ID FLEXERA_SERVICE_ACCOUNT_CLIENT_SECRET FLEXERA_ORG_ID FLEXERA_PROJECT_ID]
+  missing_env = required_env.select { |name| ENV[name].to_s.empty? }
+
+  # Secrets are not available to pull requests from forks, so skip rather than fail.
+  unless missing_env.empty?
+    puts "Skipping syntax check; missing environment variables: #{missing_env.join(', ')}"
+    return false
+  end
+
+  begin
+    result = policy_flexera_validate(file)
+  rescue StandardError => e
+    return "Unable to check policy template syntax with the Flexera Policy API: #{e.message}"
+  end
+
+  case result[:status]
+  when "200"
+    return false
+  when "422"
+    errors = result[:body]["errors"] || []
+    details = errors.map do |error|
+      "  origin: #{error['origin']}\n  problem: #{error['problem']}\n  summary: #{error['summary']}\n  resolution: #{error['resolution']}"
+    end
+    details = ["  #{result[:body]['message']}"] if details.empty?
+    count = "#{errors.size} syntax error#{errors.size == 1 ? '' : 's'} found:"
+    details = "#{count}\n#{details.join("\n\n")}"
+
+    if meta_policy == "meta"
+      "Syntax errors detected in meta policy. Please fix the issues in the child policy or in the meta policy generation tools that are causing these errors:\n\n#{details}".strip
+    else
+      "Syntax errors detected in policy:\n\n#{details}".strip
+    end
+  else
+    "Unable to check policy template syntax: Flexera Policy API returned HTTP #{result[:status]} #{result[:body]['message']}".strip
+  end
 end
 
 ### Filename Casing test
