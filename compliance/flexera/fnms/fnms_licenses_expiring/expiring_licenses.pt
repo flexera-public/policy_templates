@@ -8,7 +8,7 @@ severity "medium"
 category "Compliance"
 default_frequency "weekly"
 info(
-  version: "2.5.1",
+  version: "2.6.0",
   provider: "Flexera",
   service: "IT Asset Management",
   policy_set: "IT Asset Management",
@@ -33,6 +33,15 @@ parameter "param_expiring" do
   label "Time Period of Expiration"
   description "Number of days out to search for license expiration"
   default 90
+end
+
+parameter "param_include_expired" do
+  type "string"
+  category "Policy Settings"
+  label "Include Expired Licenses"
+  description "Whether or not to include licenses that have already expired in the results. If set to 'No', only licenses that have yet to expire will be reported."
+  allowed_values "Yes", "No"
+  default "Yes"
 end
 
 parameter "param_incident_csv" do
@@ -95,11 +104,11 @@ datasource "ds_licenses" do
 end
 
 datasource "ds_check_date" do
-  run_script $js_check_date, $ds_licenses, $param_expiring, $param_incident_csv
+  run_script $js_check_date, $ds_licenses, $param_expiring, $param_include_expired, $param_incident_csv
 end
 
 script "js_check_date", type: "javascript" do
-  parameters "ds_licenses", "param_expiring", "param_incident_csv"
+  parameters "ds_licenses", "param_expiring", "param_include_expired", "param_incident_csv"
   result "result"
   code <<-'EOS'
   csv_message = param_incident_csv == "false" ? "" : "Incident table CSV file has been attached to emails for this incident."
@@ -107,11 +116,23 @@ script "js_check_date", type: "javascript" do
   result = []
 
   _.each(ds_licenses[0].values, function (license) {
+    if (!license.expiryDate) {
+      return;
+    }
+    if (license.licenseStatus == 'Retired' || license.licenseStatus == '[Retired]') {
+      return;
+    }
+
     var startDate = new Date(license.expiryDate); // Inventory Date
     var endDate = new Date();
     var timeDifference =  startDate.getTime() - endDate.getTime();
     var daysDifference = parseInt(timeDifference / (1000 * 3600 * 24));
-    if ((daysDifference <= param_expiring && license.expiryDate) && (license.licenseStatus != 'Retired' && license.licenseStatus != '[Retired]')) {
+
+    if (daysDifference < 0 && param_include_expired != "Yes") {
+      return;
+    }
+
+    if (daysDifference <= param_expiring)
       license.expiring = 1;
       license.csv_message = csv_message;
       result.push(license);
