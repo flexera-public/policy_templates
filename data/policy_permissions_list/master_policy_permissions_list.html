@@ -161,6 +161,19 @@
   .btn:disabled { opacity: .5; cursor: not-allowed; }
 
   .catalog-scroll { flex: 1; min-height: 0; overflow-y: auto; overscroll-behavior: contain; }
+  .list-tabs { display: flex; flex: none; gap: 2px; padding: 0 12px; border-bottom: 1px solid var(--border); background: var(--surface); overflow-x: auto; }
+  .list-tabs[hidden] { display: none; }
+  .list-tab { background: none; border: 0; border-bottom: 3px solid transparent; padding: 12px 12px 9px; font-size: 14px; font-weight: 600; color: var(--muted); white-space: nowrap; display: flex; gap: 8px; align-items: center; }
+  .list-tab:hover { color: var(--text); }
+  .list-tab.active { color: var(--brand); border-bottom-color: var(--brand); }
+  .list-tab .count { background: var(--surface-2); border: 1px solid var(--border); font-size: 11px; border-radius: 999px; padding: 0 7px; color: var(--muted); }
+  .catalog-pane[data-list="recommended"] #catChips, .catalog-pane[data-list="recommended"] #cloudSelect { display: none; }
+  .rec-note { padding: 12px 18px; font-size: 13px; color: var(--muted); background: var(--brand-soft); border-bottom: 1px solid var(--border); }
+  .rec-note p { margin: 0; }
+  .rec-note p + p { margin-top: 6px; }
+  .rec-note .btn { margin-left: 6px; padding: 3px 10px; }
+  .rec-note .warn { color: var(--warn); }
+  .chip.meta { background: var(--brand-soft); color: var(--brand); border-color: transparent; }
   .catalog-note { padding: 16px 18px 22px; font-size: 12.5px; color: var(--muted); border-top: 1px solid var(--border); }
   .catalog-note p { margin: 4px 0; }
   .group-head {
@@ -352,6 +365,12 @@
     "master_policy_permissions_list.json",
     "https://raw.githubusercontent.com/flexera-public/policy_templates/refs/heads/master/data/policy_permissions_list/master_policy_permissions_list.json"
   ];
+  var REC_URLS = [
+    "../active_policy_list/generally_recommended_templates.json",
+    "generally_recommended_templates.json",
+    "https://raw.githubusercontent.com/flexera-public/policy_templates/refs/heads/master/data/active_policy_list/generally_recommended_templates.json"
+  ];
+  var REC_LABELS = { flexera: "Flexera", aws: "AWS", azure: "Azure", google: "Google" };
   var CRED_BASE = "https://docs.flexera.com/flexera-one/automation/automation-administration/managing-credentials-for-policy-access-to-external-systems/provider-specific-credentials";
 
   var PROVIDERS = {
@@ -386,7 +405,10 @@
     cloud: "all",
     opts: { action: true, conditional: true, meta: false },
     selOpen: false,
-    tab: null
+    tab: null,
+    list: "all",
+    recOrder: [],
+    recMissing: []
   };
 
   function $(id) { return document.getElementById(id); }
@@ -402,11 +424,11 @@
 
   /* ---------- Data loading ---------- */
 
-  function loadData() {
+  function loadData(urls) {
     var i = 0;
     function next() {
-      if (i >= DATA_URLS.length) { return Promise.reject(new Error("Unable to load catalog data")); }
-      var url = DATA_URLS[i++];
+      if (i >= urls.length) { return Promise.reject(new Error("Unable to load catalog data")); }
+      var url = urls[i++];
       return fetch(url, { cache: "no-cache" }).then(function (r) {
         if (!r.ok) { throw new Error("HTTP " + r.status); }
         return r.json();
@@ -441,7 +463,31 @@
 
   /* ---------- Initialisation ---------- */
 
-  function init(json) {
+  // Recommended names with a "Meta Parent: " prefix refer to the meta parent policy of the template with the remaining name
+  function applyRecommended(rec) {
+    state.recOrder = [];
+    state.recMissing = [];
+    if (!rec || typeof rec !== "object") { return; }
+    var byName = {};
+    state.policies.forEach(function (p) { byName[p.name] = p; });
+    Object.keys(rec).forEach(function (group) {
+      if (!Array.isArray(rec[group])) { return; }
+      var found = 0;
+      rec[group].forEach(function (raw) {
+        var meta = /^Meta Parent:\s*/.test(raw);
+        var p = byName[raw.replace(/^Meta Parent:\s*/, "")];
+        if (!p) { state.recMissing.push(raw); return; }
+        if (!p.rec) { p.rec = { group: group, meta: meta }; found++; }
+      });
+      if (found) { state.recOrder.push(group); }
+    });
+  }
+
+  function recCount() { return state.policies.filter(function (p) { return p.rec; }).length; }
+  function groupOf(p) { return state.list === "recommended" ? p.rec.group : p.cat; }
+  function groupLabel(k) { return state.list === "recommended" ? (REC_LABELS[k] || catLabel(k)) : catLabel(k); }
+
+  function init(json, rec) {
     var values = (json && json.values) || [];
     if (!values.length) { showLoadError(); toast("No policy templates found in that file"); return; }
 
@@ -467,6 +513,7 @@
     state.byId = {};
     state.policies.forEach(function (p) { state.byId[p.id] = p; });
 
+    applyRecommended(rec);
     readHash();
     buildShell();
     renderAll();
@@ -485,6 +532,7 @@
         if (state.byId[id]) { state.selected.add(id); }
       });
     }
+    if (params.get("list") === "rec" && state.recOrder.length) { state.list = "recommended"; }
     var o = params.get("opts");
     if (o !== null) {
       state.opts.action = o.indexOf("a") >= 0;
@@ -496,7 +544,7 @@
   function writeHash() {
     var keys = state.policies.filter(function (p) { return state.selected.has(p.id); }).map(function (p) { return p.key; });
     var o = (state.opts.action ? "a" : "") + (state.opts.conditional ? "c" : "") + (state.opts.meta ? "m" : "");
-    var h = keys.length ? "sel=" + keys.map(function (k) { return encodeURIComponent(k).replace(/%2F/g, "/"); }).join(",") + "&opts=" + o : "";
+    var h = keys.length ? "sel=" + keys.map(function (k) { return encodeURIComponent(k).replace(/%2F/g, "/"); }).join(",") + "&opts=" + o + (state.list === "recommended" ? "&list=rec" : "") : "";
     history.replaceState(null, "", location.pathname + location.search + (h ? "#" + h : ""));
   }
 
@@ -514,7 +562,11 @@
         '<button type="button" class="view-tab" data-view="results" role="tab">Permissions<span class="count" id="tabCount">0</span></button>' +
       '</div>' +
       '<div class="workspace" id="workspace" data-view="catalog">' +
-        '<section class="card pane catalog-pane" aria-label="Policy templates">' +
+        '<section class="card pane catalog-pane" id="catalogPane" data-list="all" aria-label="Policy templates">' +
+          '<div class="list-tabs" id="listTabs" role="tablist"' + (state.recOrder.length ? "" : " hidden") + '>' +
+            '<button type="button" class="list-tab" data-list="all" role="tab">All templates<span class="count" id="allCount">0</span></button>' +
+            '<button type="button" class="list-tab" data-list="recommended" role="tab">Generally recommended<span class="count" id="recCount">0</span></button>' +
+          '</div>' +
           '<div class="toolbar">' +
             '<div class="search">' +
               '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>' +
@@ -565,6 +617,13 @@
       var b = e.target.closest("[data-view]");
       if (b) { setView(b.getAttribute("data-view")); }
     });
+    $("listTabs").addEventListener("click", function (e) {
+      var b = e.target.closest("[data-list]");
+      if (b) { setList(b.getAttribute("data-list")); }
+    });
+    $("catalog").addEventListener("click", function (e) {
+      if (e.target.closest("[data-enable-meta]")) { state.opts.meta = true; renderCatalog(); renderResults(); writeHash(); }
+    });
     $("results").addEventListener("click", onResultsClick);
     $("results").addEventListener("change", function (e) {
       if (e.target.matches("input[data-opt]")) {
@@ -586,11 +645,22 @@
     });
   }
 
+  function setList(l) {
+    if (state.list === l) { return; }
+    state.list = l;
+    renderFilters(); renderCatalog(); writeHash();
+    document.querySelector(".catalog-scroll").scrollTop = 0;
+  }
+
   /* ---------- Filtering ---------- */
 
   function matches(p, skipCat, skipCloud) {
-    if (!skipCat && state.cat !== "all" && p.cat !== state.cat) { return false; }
-    if (!skipCloud && state.cloud !== "all" && p.cloud !== state.cloud) { return false; }
+    if (state.list === "recommended") {
+      if (!p.rec) { return false; }
+    } else {
+      if (!skipCat && state.cat !== "all" && p.cat !== state.cat) { return false; }
+      if (!skipCloud && state.cloud !== "all" && p.cloud !== state.cloud) { return false; }
+    }
     if (state.q && p.hay.indexOf(state.q) < 0) { return false; }
     return true;
   }
@@ -599,6 +669,12 @@
   /* ---------- Rendering: filters ---------- */
 
   function renderFilters() {
+    $("catalogPane").setAttribute("data-list", state.list);
+    document.querySelectorAll(".list-tab").forEach(function (b) {
+      b.classList.toggle("active", b.getAttribute("data-list") === state.list);
+    });
+    $("allCount").textContent = state.policies.length;
+    $("recCount").textContent = recCount();
     var cats = {}, clouds = {}, totalCat = 0, totalCloud = 0;
     state.policies.forEach(function (p) {
       if (matches(p, true, false)) { cats[p.cat] = (cats[p.cat] || 0) + 1; totalCat++; }
@@ -640,6 +716,9 @@
     var chips = p.providers.length
       ? p.provNames.map(function (n) { return '<span class="chip">' + esc(provLabel(n)) + '</span>'; }).join("")
       : '<span class="chip warn" title="This template has no permission metadata in the master list">No permission data</span>';
+    if (state.list === "recommended" && p.rec && p.rec.meta) {
+      chips = '<span class="chip meta" title="Recommended to be applied through its Meta Parent policy, which deploys it across all accounts. The Meta policy permissions apply.">Meta Parent</span>' + chips;
+    }
     var detail = "";
     if (open) {
       detail = p.providers.map(function (pr) {
@@ -662,21 +741,33 @@
     '</div>';
   }
 
+  function recNote() {
+    if (state.list !== "recommended") { return ""; }
+    var html = '<div class="rec-note"><p>These templates are curated by Flexera as recommended for all customers using each platform. Entries marked <b>Meta Parent</b> are recommended to be applied through their Meta Parent policy, which also needs the <b>Meta policy</b> permissions.' +
+      (state.opts.meta ? "" : ' <button type="button" class="btn" data-enable-meta="1">Include Meta policy permissions</button>') + '</p>';
+    if (state.recMissing.length) {
+      html += '<p class="warn">Not found in the permissions list: ' + esc(state.recMissing.join("; ")) + '.</p>';
+    }
+    return html + '</div>';
+  }
+
   function renderCatalog() {
     var list = visible();
     $("matchInfo").textContent = plural(list.length, "template") + " shown";
     if (!list.length) {
-      $("catalog").innerHTML = '<div class="empty"><h3>No policy templates match</h3><div>Try a different search term or clear the filters.</div></div>';
+      $("catalog").innerHTML = recNote() + '<div class="empty"><h3>No policy templates match</h3><div>Try a different search term or clear the filters.</div></div>';
       return;
     }
     var groups = {};
-    list.forEach(function (p) { (groups[p.cat] = groups[p.cat] || []).push(p); });
-    var order = Object.keys(CATEGORY_LABELS).filter(function (k) { return groups[k]; })
-      .concat(Object.keys(groups).filter(function (k) { return !CATEGORY_LABELS[k]; }));
-    $("catalog").innerHTML = order.map(function (k) {
+    list.forEach(function (p) { var g = groupOf(p); (groups[g] = groups[g] || []).push(p); });
+    var order = state.list === "recommended"
+      ? state.recOrder.filter(function (k) { return groups[k]; })
+      : Object.keys(CATEGORY_LABELS).filter(function (k) { return groups[k]; })
+        .concat(Object.keys(groups).filter(function (k) { return !CATEGORY_LABELS[k]; }));
+    $("catalog").innerHTML = recNote() + order.map(function (k) {
       var items = groups[k];
       var allSel = items.every(function (p) { return state.selected.has(p.id); });
-      return '<div class="group-head"><span>' + esc(catLabel(k)) + ' (' + items.length + ')</span>' +
+      return '<div class="group-head"><span>' + esc(groupLabel(k)) + ' (' + items.length + ')</span>' +
         '<button type="button" data-group="' + esc(k) + '" data-all="' + (allSel ? "0" : "1") + '">' + (allSel ? "Deselect group" : "Select group") + '</button></div>' +
         items.map(rowHtml).join("");
     }).join("");
@@ -686,7 +777,7 @@
     var g = e.target.closest("[data-group]");
     if (g) {
       var on = g.getAttribute("data-all") === "1";
-      visible().filter(function (p) { return p.cat === g.getAttribute("data-group"); })
+      visible().filter(function (p) { return groupOf(p) === g.getAttribute("data-group"); })
         .forEach(function (p) { if (on) { state.selected.add(p.id); } else { state.selected.delete(p.id); } });
       onSelectionChange();
       return;
@@ -725,7 +816,7 @@
     var list = visible();
     document.querySelectorAll("[data-group]").forEach(function (b) {
       var k = b.getAttribute("data-group");
-      var items = list.filter(function (p) { return p.cat === k; });
+      var items = list.filter(function (p) { return groupOf(p) === k; });
       var allSel = items.length && items.every(function (p) { return state.selected.has(p.id); });
       b.setAttribute("data-all", allSel ? "0" : "1");
       b.textContent = allSel ? "Deselect group" : "Select group";
@@ -1027,7 +1118,10 @@
     renderFilters(); renderCatalog(); renderResults(); updateStats();
   }
 
-  loadData().then(init, showLoadError);
+  loadData(DATA_URLS).then(function (json) {
+    // The recommended list is optional; the page works without it (the tab is simply hidden)
+    return loadData(REC_URLS).then(function (rec) { return init(json, rec); }, function () { return init(json); });
+  }, showLoadError);
 })();
 </script>
 </body>
