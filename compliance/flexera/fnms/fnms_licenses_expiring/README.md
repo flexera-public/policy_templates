@@ -26,6 +26,7 @@ This policy template has the following input parameters:
 
 - *Email Addresses* - A list of email address(es) to notify
 - *Time Period of Expiration* - Time Period, in days, to find licenses expiring within
+- *Include Expired Licenses* - Whether or not to include licenses that have already expired. If set to 'No', only licenses that have yet to expire will be reported. Default is "Yes".
 - *Attach CSV To Incident Email* - Whether or not to attach the results as a CSV file to the incident email.
 - *Incident Table Rows for Email Body (#)* - The number of results to include in the incident table in the incident email. Set to '0' to not show an incident table at all, and '100000' to include all results. Does not impact attached CSV files or the incident as presented in Flexera One.
 

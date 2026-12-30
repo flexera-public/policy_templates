@@ -1,5 +1,9 @@
 # Changelog
 
+## v2.6.0
+
+- Added `Include Expired Licenses` parameter to decide whether or not to report licenses that have already expired. Default option is "yes". The default option has the same behavior as previous version.
+
 ## v2.5.1
 
 - Fixed an issue where the policy could produce an error when a license record returned by the API had a null or missing expiry date field.
