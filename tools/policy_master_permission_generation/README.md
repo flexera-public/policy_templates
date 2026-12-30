@@ -2,6 +2,14 @@
 
 This script parses the `README.md` files for each Policy Template and generates a policy permission list dataset which can be used to generate other artifacts that require permissions.
 
+## Requirements
+
+The PDF versions of the permission list are rendered with a headless Chromium-based browser (Chromium, Google Chrome, or Chrome for Testing). The script automatically looks for `google-chrome`, `google-chrome-stable`, `chromium`, `chromium-browser`, or `chrome` on the `PATH`. To use a browser installed elsewhere, set the `CHROME_BIN` environment variable to its full path:
+
+```sh
+CHROME_BIN=/path/to/chromium ruby tools/policy_master_permission_generation/generate_policy_master_permissions.rb
+```
+
 ## Enabling a Policy Template for Automated Policy Permission Generation
 
 1. Open `.pt` file in code editor to review
