@@ -7,8 +7,55 @@ require 'json'
 require 'fileutils'
 require 'yaml'
 require 'csv'
-require 'pdfkit'
 require 'base64'
+require 'open3'
+require 'tmpdir'
+
+# Locates a Chromium-based browser used to render HTML to PDF.
+# Set the CHROME_BIN environment variable to override auto-detection.
+def find_chrome
+  candidates = [ENV['CHROME_BIN']].compact.reject(&:empty?)
+  candidates += %w[google-chrome google-chrome-stable chromium chromium-browser chrome]
+
+  candidates.each do |candidate|
+    if candidate.include?('/')
+      return candidate if File.executable?(candidate)
+    else
+      ENV['PATH'].to_s.split(File::PATH_SEPARATOR).each do |dir|
+        path = File.join(dir, candidate)
+        return path if File.file?(path) && File.executable?(path)
+      end
+    end
+  end
+
+  abort "ERROR: No Chromium-based browser found. Install Chromium or Google Chrome, or set CHROME_BIN to its path."
+end
+
+# Renders an HTML string to a PDF file using headless Chromium
+def html_to_pdf(html, pdf_path)
+  chrome = find_chrome
+
+  Dir.mktmpdir('policy_permissions_pdf') do |tmp_dir|
+    html_path = File.join(tmp_dir, 'document.html')
+    File.write(html_path, html)
+
+    output, status = Open3.capture2e(
+      chrome,
+      '--headless',
+      '--disable-gpu',
+      '--no-sandbox', # Required when running as root or inside containers such as CI runners
+      '--disable-dev-shm-usage',
+      '--no-pdf-header-footer',
+      "--user-data-dir=#{File.join(tmp_dir, 'profile')}",
+      "--print-to-pdf=#{File.expand_path(pdf_path)}",
+      "file://#{html_path}"
+    )
+
+    unless status.success? && File.exist?(pdf_path)
+      abort "ERROR: Failed to generate #{pdf_path} with #{chrome}:\n#{output}"
+    end
+  end
+end
 
 # Code for generating HTML for a PDF
 def generate_pdf_html(values)
@@ -76,7 +123,7 @@ def generate_pdf_html(values)
 end
 
 # Code for generating a PDF
-def generate_pdf(data, cloud_provider, filename, permissions_list_dir, logo_svg, font)
+def generate_pdf(data, cloud_provider, filename, permissions_list_dir, logo_svg)
   template_type = ""
   template_type = cloud_provider + " " if cloud_provider != "Master"
 
@@ -86,10 +133,20 @@ def generate_pdf(data, cloud_provider, filename, permissions_list_dir, logo_svg,
     <meta charset='utf-8'>
     <title>Flexera Cloud Cost Optimization - #{cloud_provider} Policy Permissions List</title>
     <style>
+      @page {
+        margin: 0.6in;
+      }
       body {
-        font-family: 'Source Sans Pro';
-        src: url("data:font/truetype;charset=utf-8;base64,#{font}") format('truetype');
-        font-size: 20px;
+        font-family: Arial, 'Liberation Sans', Helvetica, sans-serif;
+        font-size: 14px;
+        -webkit-print-color-adjust: exact;
+        print-color-adjust: exact;
+      }
+      h1 {
+        font-size: 24px;
+      }
+      h3 {
+        break-after: avoid;
       }
     </style>
   </head>
@@ -110,8 +167,7 @@ EOS
 </html>
 EOS
 
-  pdf = PDFKit.new(html_header + generate_pdf_html(data) + html_footer)
-  pdf.to_file("#{permissions_list_dir}/#{filename}.pdf")
+  html_to_pdf(html_header + generate_pdf_html(data) + html_footer, "#{permissions_list_dir}/#{filename}.pdf")
 end
 
 class Readme
@@ -485,16 +541,15 @@ if $PROGRAM_NAME == __FILE__
 
   # Create PDF documents in '.data/policy_permissions_list' directory
   logo_svg = Base64.strict_encode64(File.read('tools/policy_master_permission_generation/flexera_logo.svg'))
-  font = Base64.strict_encode64(File.binread('tools/policy_master_permission_generation/source-sans-pro-regular.ttf'))
 
   aws_values = values.select { |v| v["name"].include?("AWS") || v["name"].include?("Amazon") }
   azure_values = values.select { |v| v["name"].include?("Azure") || v["name"].include?("AKS") || v["name"].include?("Microsoft") }
   google_values = values.select { |v| v["name"].include?("Google") || v["name"].include?("GCP") || v["name"].include?("GCE") }
   oracle_values = values.select { |v| v["name"].include?("Oracle") || v["name"].include?("OCI") }
 
-  generate_pdf(values, "Master", "master_policy_permissions_list", permissions_list_dir, logo_svg, font)
-  generate_pdf(aws_values, "AWS", "master_policy_permissions_list_aws", permissions_list_dir, logo_svg, font)
-  generate_pdf(azure_values, "Azure", "master_policy_permissions_list_azure", permissions_list_dir, logo_svg, font)
-  generate_pdf(google_values, "Google", "master_policy_permissions_list_google", permissions_list_dir, logo_svg, font)
-  generate_pdf(oracle_values, "Oracle", "master_policy_permissions_list_oracle", permissions_list_dir, logo_svg, font)
+  generate_pdf(values, "Master", "master_policy_permissions_list", permissions_list_dir, logo_svg)
+  generate_pdf(aws_values, "AWS", "master_policy_permissions_list_aws", permissions_list_dir, logo_svg)
+  generate_pdf(azure_values, "Azure", "master_policy_permissions_list_azure", permissions_list_dir, logo_svg)
+  generate_pdf(google_values, "Google", "master_policy_permissions_list_google", permissions_list_dir, logo_svg)
+  generate_pdf(oracle_values, "Oracle", "master_policy_permissions_list_oracle", permissions_list_dir, logo_svg)
 end
