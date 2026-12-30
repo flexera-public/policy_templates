@@ -1,6 +1,6 @@
 # Policy Permissions List
 
-This directory contains auto-generated files listing all permissions required by policy templates in the catalog. **Do not manually modify these files** - they are regenerated automatically.
+This directory contains auto-generated files listing all permissions required by policy templates in the catalog, plus an interactive HTML tool for browsing them. **Do not manually modify the auto-generated files** - they are regenerated automatically.
 
 See [`tools/policy_master_permission_generation/`](https://github.com/flexera-public/policy_templates/tree/master/tools/policy_master_permission_generation) for the scripts that produce these files.
 
@@ -101,3 +101,17 @@ Each object in `permissions` contains:
   ]
 }
 ```
+
+## Manually Maintained Files
+
+### master_policy_permissions_list.html
+
+**Workflow:** [Publish Policy Permissions Builder to GitHub Pages](https://github.com/flexera-public/policy_templates/blob/master/.github/workflows/publish-policy-permissions-page.yaml)
+
+**Published at:** <https://flexera-public.github.io/policy_templates/>
+
+**Description:** A self-contained, interactive page that reads `master_policy_permissions_list.json` and lets a user select the policy templates they intend to use. It then outputs the combined Flexera roles and cloud provider permissions required, grouped by credential type. Features include search (by template name, path, or permission), category and platform filters, a "Generally recommended" tab that lists the templates from [`generally_recommended_templates.json`](../active_policy_list/generally_recommended_templates.json) grouped by platform (entries named "Meta Parent: ..." are mapped to the template they deploy and flagged), toggles for including action, situational, and meta policy permissions, per-permission template attribution, copy as list, AWS IAM policy JSON, or Google custom role YAML, CSV and JSON download, and a shareable link that stores the selection in the URL.
+
+Because browsers block `fetch` from `file://` pages, serve the directory over HTTP to use it locally (for example `python3 -m http.server` from this directory; serve the parent `data` directory instead if you want the recommended tab to load the local copy of the recommended list rather than the one on GitHub). If the local JSON cannot be loaded, the page falls back to the copy on GitHub, and then to a manual file picker. The recommended tab is hidden if its list cannot be loaded.
+
+The workflow republishes the page, together with `master_policy_permissions_list.json` and `generally_recommended_templates.json`, whenever any of these files change on `master`, so the published tool always reflects the latest data.
