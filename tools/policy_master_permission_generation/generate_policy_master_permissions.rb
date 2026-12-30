@@ -7,8 +7,86 @@ require 'json'
 require 'fileutils'
 require 'yaml'
 require 'csv'
-require 'pdfkit'
 require 'base64'
+require 'open3'
+require 'tmpdir'
+
+# Locates a Chromium-based browser used to render HTML to PDF.
+# Set the CHROME_BIN environment variable to override auto-detection.
+def find_chrome
+  candidates = [ENV['CHROME_BIN']].compact.reject(&:empty?)
+  candidates += %w[google-chrome google-chrome-stable chromium chromium-browser chrome]
+
+  candidates.each do |candidate|
+    if candidate.include?('/')
+      return candidate if File.executable?(candidate)
+    else
+      ENV['PATH'].to_s.split(File::PATH_SEPARATOR).each do |dir|
+        path = File.join(dir, candidate)
+        return path if File.file?(path) && File.executable?(path)
+      end
+    end
+  end
+
+  abort "ERROR: No Chromium-based browser found. Install Chromium or Google Chrome, or set CHROME_BIN to its path."
+end
+
+# Renders an HTML string to a PDF file using headless Chromium
+def html_to_pdf(html, pdf_path)
+  chrome = find_chrome
+
+  Dir.mktmpdir('policy_permissions_pdf') do |tmp_dir|
+    html_path = File.join(tmp_dir, 'document.html')
+    File.write(html_path, html)
+
+    output, status = Open3.capture2e(
+      chrome,
+      '--headless',
+      '--disable-gpu',
+      '--no-sandbox', # Required when running as root or inside containers such as CI runners
+      '--disable-dev-shm-usage',
+      '--no-pdf-header-footer',
+      "--user-data-dir=#{File.join(tmp_dir, 'profile')}",
+      "--print-to-pdf=#{File.expand_path(pdf_path)}",
+      "file://#{html_path}"
+    )
+
+    unless status.success? && File.exist?(pdf_path)
+      abort "ERROR: Failed to generate #{pdf_path} with #{chrome}:\n#{output}"
+    end
+  end
+end
+
+# Display names for credential providers, used in the PDF and CSV documents
+PROVIDER_NAMES = {
+  "aws" => "AWS",
+  "azure_rm" => "Azure Resource Manager",
+  "azure_storage" => "Azure Storage",
+  "azure_ea_china" => "Azure China Enterprise Agreement",
+  "azure_graph" => "Microsoft Graph",
+  "gce" => "Google Cloud",
+  "flexera" => "Flexera",
+  "turbonomic" => "Turbonomic",
+  "github" => "GitHub",
+  "servicenow" => "ServiceNow",
+  "okta" => "Okta"
+}.freeze
+
+READ_ONLY_BADGE = "<i><span style=\"color:green;font-size:65%;\">Read Only</span></i>"
+WRITE_BADGE = "<i><span style=\"color:red;font-size:65%;\">Write</span></i>"
+
+# Code for generating the HTML list of permissions of one kind (Required/Optional) for a provider
+def permission_list_html(provider_name, kind, permissions)
+  return "" if permissions.empty?
+
+  html = +"<p><b>#{provider_name} #{kind} Permissions:</b><br>"
+
+  permissions.sort_by { |v| v["name"] }.each do |permission|
+    html << "#{permission["name"]}  #{permission["read_only"] ? READ_ONLY_BADGE : WRITE_BADGE}<br>"
+  end
+
+  html
+end
 
 # Code for generating HTML for a PDF
 def generate_pdf_html(values)
@@ -20,53 +98,12 @@ def generate_pdf_html(values)
     html_content << "<h3>#{value["name"]} <span style=\"font-size:70%;font-weight:normal;\">#{value["version"]}</span></h3>"
 
     value[:providers].sort_by { |v| v[:name] }.each do |provider|
-      provider_name = ""
+      # Oracle is intentionally absent from the PDF provider names, so its headings have no provider prefix
+      provider_name = PROVIDER_NAMES.fetch(provider[:name], "")
+      required, not_required = provider[:permissions].partition { |p| p["required"] }
 
-      case provider[:name]
-      when "aws"
-        provider_name = "AWS"
-      when "azure_rm"
-        provider_name = "Azure Resource Manager"
-      when "azure_storage"
-        provider_name = "Azure Storage"
-      when "azure_ea_china"
-        provider_name = "Azure China Enterprise Agreement"
-      when "azure_graph"
-        provider_name = "Microsoft Graph"
-      when "gce"
-        provider_name = "Google Cloud"
-      when "flexera"
-        provider_name = "Flexera"
-      when "turbonomic"
-        provider_name = "Turbonomic"
-      when "github"
-        provider_name = "GitHub"
-      when "servicenow"
-        provider_name = "ServiceNow"
-      when "okta"
-        provider_name = "Okta"
-      end
-
-      required = provider[:permissions].select { |p| p["required"] }
-      not_required = provider[:permissions].select { |p| !p["required"] }
-
-      if required.length > 0
-        html_content << "<p><b>#{provider_name} Required Permissions:</b><br>"
-
-        required.sort_by { |v| v["name"] }.each do |permission|
-          read_only = permission["read_only"] ? "<i><span style=\"color:green;font-size:65%;\">Read Only</span></i>" : "<i><span style=\"color:red;font-size:65%;\">Write</span></i>"
-          html_content << "#{permission["name"]}  #{read_only}<br>"
-        end
-      end
-
-      if not_required.length > 0
-        html_content << "<p><b>#{provider_name} Optional Permissions:</b><br>"
-
-        not_required.sort_by { |v| v["name"] }.each do |permission|
-          read_only = permission["read_only"] ? "<i><span style=\"color:green;font-size:65%;\">Read Only</span></i>" : "<i><span style=\"color:red;font-size:65%;\">Write</span></i>"
-          html_content << "#{permission["name"]}  #{read_only}<br>"
-        end
-      end
+      html_content << permission_list_html(provider_name, "Required", required)
+      html_content << permission_list_html(provider_name, "Optional", not_required)
     end
 
     html_content << "<hr>"
@@ -76,7 +113,7 @@ def generate_pdf_html(values)
 end
 
 # Code for generating a PDF
-def generate_pdf(data, cloud_provider, filename, permissions_list_dir, logo_svg, font)
+def generate_pdf(data, cloud_provider, filename, permissions_list_dir, logo_svg)
   template_type = ""
   template_type = cloud_provider + " " if cloud_provider != "Master"
 
@@ -86,10 +123,20 @@ def generate_pdf(data, cloud_provider, filename, permissions_list_dir, logo_svg,
     <meta charset='utf-8'>
     <title>Flexera Cloud Cost Optimization - #{cloud_provider} Policy Permissions List</title>
     <style>
+      @page {
+        margin: 0.6in;
+      }
       body {
-        font-family: 'Source Sans Pro';
-        src: url("data:font/truetype;charset=utf-8;base64,#{font}") format('truetype');
-        font-size: 20px;
+        font-family: Arial, 'Liberation Sans', Helvetica, sans-serif;
+        font-size: 14px;
+        -webkit-print-color-adjust: exact;
+        print-color-adjust: exact;
+      }
+      h1 {
+        font-size: 24px;
+      }
+      h3 {
+        break-after: avoid;
       }
     </style>
   </head>
@@ -100,7 +147,7 @@ def generate_pdf(data, cloud_provider, filename, permissions_list_dir, logo_svg,
     <ul>
       <li>Required permissions may change as policy templates in the catalog are updated. An up-to-date version of this PDF file is <a href="https://raw.githubusercontent.com/flexera-public/policy_templates/refs/heads/master/data/policy_permissions_list/#{filename}.pdf">available in the Flexera Policy Template Github Repository</a>.</li>
       <li><i>Required</i> permissions are required for the policy template in question to work correctly; <i>optional</i> permissions enable additional functionality.</li>
-      <li>Permissions with a green <i><span style="color:green;font-size:65%;">Read Only</span></i> label are read-only, while those with a red <i><span style="color:red;font-size:65%;">Write</span></i> label can potentially make changes to your cloud environment.</li>
+      <li>Permissions with a green #{READ_ONLY_BADGE} label are read-only, while those with a red #{WRITE_BADGE} label can potentially make changes to your cloud environment.</li>
     </ul>
     <hr>
 EOS
@@ -110,17 +157,16 @@ EOS
 </html>
 EOS
 
-  pdf = PDFKit.new(html_header + generate_pdf_html(data) + html_footer)
-  pdf.to_file("#{permissions_list_dir}/#{filename}.pdf")
+  html_to_pdf(html_header + generate_pdf_html(data) + html_footer, "#{permissions_list_dir}/#{filename}.pdf")
 end
 
 class Readme
-	attr_accessor :path, :credentials
+  attr_accessor :path, :credentials
 
-	def initialize(path, credentials: [])
-		@path = path
-		@credentials = credentials
-	end
+  def initialize(path, credentials: [])
+    @path = path
+    @credentials = credentials
+  end
 end
 
 class PolicyTemplate
@@ -133,102 +179,73 @@ class PolicyTemplate
   end
 end
 
+# README credential section headings, in lookup order, and the provider each one maps to
+CREDENTIAL_SECTIONS = {
+  "[**AWS Credentials**]" => "aws",
+  "[**AWS Credential**]" => "aws",
+  "[**Azure Resource Manager Credential**]" => "azure_rm",
+  "[**Azure Storage Credential**]" => "azure_storage",
+  "[**Azure China Enterprise Agreement Credential**]" => "azure_ea_china",
+  "[**Microsoft Graph Credential**]" => "azure_graph",
+  "[**Google Cloud Credential**]" => "gce",
+  "[**Oracle Credential**]" => "oracle",
+  "[**Flexera Credential**]" => "flexera",
+  "[**Turbonomic Credential**]" => "turbonomic",
+  "[**GitHub Credential**]" => "github",
+  "[**ServiceNow Credential**]" => "servicenow",
+  "[**Okta Credential**]" => "okta"
+}.freeze
+
+# Footnote markers (as they appear at the start of a README line) mapped to the symbol used after a permission
+NOTE_MARKERS = {
+  "\\*" => "*",
+  "\u2020" => "\u2020",
+  "\u2021" => "\u2021",
+  "\u00a7" => "\u00a7",
+  "\u2016" => "\u2016",
+  "\u00b6" => "\u00b6"
+}.freeze
+
+PERMISSION_PATTERN = /-\s*`([^`]+)`([\*†‡§‖¶]*)/
+WRITE_PERMISSION_PATTERN = /write|create|delete|start|stop|modify|update|change/i
+
 # Process README files
 def extract_permissions_from_readme(readme_content)
   policy_credentials = []
 
   # Identify Sections to look for Permissions, Roles, APIs
-  sections = [
-    "[**AWS Credentials**]",
-    "[**AWS Credential**]",
-    "[**Azure Resource Manager Credential**]",
-    "[**Azure Storage Credential**]",
-    "[**Azure China Enterprise Agreement Credential**]",
-    "[**Microsoft Graph Credential**]",
-    "[**Google Cloud Credential**]",
-    "[**Oracle Credential**]",
-    "[**Flexera Credential**]",
-    "[**Turbonomic Credential**]",
-    "[**GitHub Credential**]",
-    "[**ServiceNow Credential**]",
-    "[**Okta Credential**]"
-  ]
-
-  sections.each do |section|
-    case section
-    when "[**AWS Credentials**]", "[**AWS Credential**]"
-      provider = "aws"
-    when "[**Azure Resource Manager Credential**]"
-      provider = "azure_rm"
-    when "[**Azure Storage Credential**]"
-      provider = "azure_storage"
-    when "[**Azure China Enterprise Agreement Credential**]"
-      provider = "azure_ea_china"
-    when "[**Microsoft Graph Credential**]"
-      provider = "azure_graph"
-    when "[**Google Cloud Credential**]"
-      provider = "gce"
-    when "[**Oracle Credential**]"
-      provider = "oracle"
-    when "[**Flexera Credential**]"
-      provider = "flexera"
-    when "[**Turbonomic Credential**]"
-      provider = "turbonomic"
-    when "[**GitHub Credential**]"
-      provider = "github"
-    when "[**ServiceNow Credential**]"
-      provider = "servicenow"
-    when "[**Okta Credential**]"
-      provider = "okta"
-    end
-
+  CREDENTIAL_SECTIONS.each do |section, provider|
     # If the Credential Section exists...
     if section_start = readme_content.index(section)
-      # Extract the text from this section
-      section_text = readme_content[section_start..-1]
+      # Extract the lines of this section, which ends at the next heading or credential entry
+      section_lines = readme_content[section_start..-1].each_line.take_while do |line|
+        stripped = line.strip
+        !(stripped.start_with?("##", "###", "- [**") && !stripped.start_with?(section))
+      end
 
-      # Find the line starting with '/*', '†', '‡', '§', '‖' or '¶' to get any specific notes around permissions from the README
+      # Find the lines starting with a footnote marker to get any specific notes around permissions from the README
       list_of_notes = []
 
-      section_text.each_line do |line|
-        break if line.strip.start_with?( "##", "###", "- [**") && !line.strip.start_with?(section)
+      section_lines.each do |line|
+        stripped = line.strip
+        marker, symbol = NOTE_MARKERS.find { |m, _| stripped.start_with?(m) }
+        next unless marker
 
-        if line.strip.start_with?("\\*")
-          asterisk_note = line.strip.sub(/^\\\*\s*/, '')
-          list_of_notes << { symbol: "*", detail: asterisk_note }
-        elsif line.strip.start_with?("\u2020")
-          dagger_note = line.strip.sub(/^\†\s*/, '')
-          list_of_notes << { symbol: "†", detail: dagger_note }
-        elsif line.strip.start_with?("\u2021")
-          cross_dagger_note = line.strip.sub(/^\‡\s*/, '')
-          list_of_notes << { symbol: "‡", detail: cross_dagger_note }
-        elsif line.strip.start_with?("\u00a7")
-          section_note = line.strip.sub(/^\§\s*/, '')
-          list_of_notes << { symbol: "§", detail: section_note }
-        elsif line.strip.start_with?("\u2016")
-          vertical_bar_note = line.strip.sub(/^\‖\s*/, '')
-          list_of_notes << { symbol: "‖", detail: vertical_bar_note }
-        elsif line.strip.start_with?("\u00b6")
-          pilcrow_note = line.strip.sub(/^\¶\s*/, '')
-          list_of_notes << { symbol: "¶", detail: pilcrow_note }
-        end
+        list_of_notes << { symbol: symbol, detail: stripped.sub(/\A#{Regexp.escape(marker)}\s*/, '') }
       end
 
       # For each line within the Section get the list of permissions and roles and push to 'policy_credentials' object
       credentials_section = ""
 
-      section_text.each_line do |line|
-        break if line.strip.start_with?( "##", "###", "- [**") && !line.strip.start_with?(section)
+      section_lines.each do |line|
+        stripped = line.strip
 
-        if line.strip == "- Roles" || line.strip == "- Role"
+        if stripped == "- Roles" || stripped == "- Role"
           credentials_section = "roles"
-        elsif line.strip == "- Permissions" || line.strip == "Permission"
+        elsif stripped == "- Permissions" || stripped == "Permission"
           credentials_section = "permissions"
         else
-          line.scan(/-\s*`([^`]+)`([\*†‡§‖¶]*)/) do |match|
-            permission = match[0]
-            trailing_symbols = match[1]
-
+          line.scan(PERMISSION_PATTERN) do |permission, trailing_symbols|
             read_only_permission = true
             required = true
 
@@ -243,15 +260,10 @@ def extract_permissions_from_readme(readme_content)
               description = note[:detail]
               required = false
 
-              if note[:detail].include?("taking action")
-                read_only_permission = false
-              end
+              read_only_permission = false if note[:detail].include?("taking action")
 
-              if note[:detail].include?("These permissions enable taking actions against cloud resources.")
-                required = true
-              end
-
-              if note[:detail].include?("does not support more granular permissions")
+              if note[:detail].include?("These permissions enable taking actions against cloud resources.") ||
+                 note[:detail].include?("does not support more granular permissions")
                 required = true
               end
 
@@ -260,23 +272,12 @@ def extract_permissions_from_readme(readme_content)
             end
 
             # Failsafe to ensure that write permissions are not marked as read-only due to README errors
-            if permission.downcase().include?("write") || permission.downcase().include?("create") || permission.downcase().include?("delete") || permission.downcase().include?("start") || permission.downcase().include?("stop") || permission.downcase().include?("modify") || permission.downcase().include?("update") || permission.downcase().include?("change")
-              read_only_permission = false
-            end
+            read_only_permission = false if permission.match?(WRITE_PERMISSION_PATTERN)
 
-            if credentials_section == "roles"
-              entry = { role: permission, provider: provider, read_only: read_only_permission, required: required }
-              entry[:description] = description if description
-              policy_credentials << entry
-            elsif credentials_section == "permissions"
-              entry = { permission: permission, provider: provider, read_only: read_only_permission, required: required }
-              entry[:description] = description if description
-              policy_credentials << entry
-            else
-              entry = { permission: permission, provider: provider, read_only: read_only_permission, required: required }
-              entry[:description] = description if description
-              policy_credentials << entry
-            end
+            # Roles are stored under :role; everything else is stored under :permission
+            entry = { (credentials_section == "roles" ? :role : :permission) => permission, provider: provider, read_only: read_only_permission, required: required }
+            entry[:description] = description if description
+            policy_credentials << entry
           end
         end
       end
@@ -316,12 +317,8 @@ if $PROGRAM_NAME == __FILE__
 
   readme_files.each do |path|
     begin
-      readme_content = File.read(path)
-      # ignore non-UTF-8 characters in readmes
-      # readme_content.force_encoding('ISO-8859-1')
-      readme_content.force_encoding('utf-8')
-      readme_content.encode('utf-8', replace: nil)
-
+      # Force UTF-8 so READMEs with unexpected encodings do not break parsing
+      readme_content = File.read(path).force_encoding('utf-8')
       policy_credentials = extract_permissions_from_readme(readme_content)
 
       readmes << Readme.new(path, credentials: policy_credentials)
@@ -335,9 +332,13 @@ if $PROGRAM_NAME == __FILE__
   master_policy_permissions_doc = {}
   values = []
 
+  # Policy Templates keyed by directory, so READMEs can be matched to them by path
+  templates_by_dir = {}
+  policy_templates.each { |template| templates_by_dir[File.dirname(template.path)] ||= template }
+
   readmes.each do |readme|
     # Match READMEs with Policy Templates based on paths
-    matching_template = policy_templates.find { |template| readme.path.gsub("/README.md", "") == File.dirname(template.path) }
+    matching_template = templates_by_dir[readme.path.gsub("/README.md", "")]
 
     if matching_template
       policy_template_details = {
@@ -347,48 +348,29 @@ if $PROGRAM_NAME == __FILE__
       }
 
       if readme.credentials
-        cred_providers = []
-
-        readme.credentials.each do |cred|
-          cred_providers.push({ name: cred[:provider] })
-        end
-
-        cred_providers = cred_providers.uniq
-
-        cred_providers.each do |provider|
-          cred_values = readme.credentials.select { |cred| cred[:provider] == provider[:name] }
-
+        cred_providers = readme.credentials.group_by { |cred| cred[:provider] }.map do |provider_name, cred_values|
+          provider = { name: provider_name }
           cred_permissions = []
           cred_roles = []
-          cred_apis = []
 
           cred_values.each do |credential|
-            if credential[:permission]
+            item_name = credential[:permission] || credential[:role]
+            next unless item_name
 
-              permission_list = {
-                "name" => credential[:permission],
-                "read_only" => credential[:read_only],
-                "required" => credential[:required]
-              }
+            item = {
+              "name" => item_name,
+              "read_only" => credential[:read_only],
+              "required" => credential[:required]
+            }
 
-              permission_list["description"] = credential[:description] if credential[:description]
+            item["description"] = credential[:description] if credential[:description]
 
-              cred_permissions.push(permission_list)
-            elsif credential[:role]
-              role_list = {
-                "name" => credential[:role],
-                "read_only" => credential[:read_only],
-                "required" => credential[:required]
-              }
-
-              role_list["description"] = credential[:description] if credential[:description]
-
-              cred_roles.push(role_list)
-            end
+            (credential[:permission] ? cred_permissions : cred_roles).push(item)
           end
 
           provider[:permissions] = cred_permissions if cred_permissions.any?
           provider[:roles] = cred_roles if cred_roles.any?
+          provider
         end
 
         policy_template_details[:providers] = cred_providers if cred_providers.any?
@@ -406,37 +388,32 @@ if $PROGRAM_NAME == __FILE__
   master_policy_permissions_doc[:values] = values
   puts values
 
+  json_output = JSON.pretty_generate(master_policy_permissions_doc)
+
   # Read existing JSON file to determine if we need to update assets.
   # Exit the script if we do not need to generate new assets.
   # Needed because the PDFs will always be "different" even if permissions have not changed.
   existing_json_path = "./data/policy_permissions_list/master_policy_permissions_list.json"
 
-  if File.exist?(existing_json_path)
-    existing_json = File.read(existing_json_path)
-
-    if existing_json == JSON.pretty_generate(master_policy_permissions_doc)
-      puts "\nNo changes detected in policy permissions. Files not generated."
-      exit
-    end
+  if File.exist?(existing_json_path) && File.read(existing_json_path) == json_output
+    puts "\nNo changes detected in policy permissions. Files not generated."
+    exit
   end
 
   # Create '.data/policy_permissions_list' directory
   # permissions_list_dir = "./dist"
   permissions_list_dir = "./data/policy_permissions_list"
-  FileUtils.mkdir_p(permissions_list_dir) unless Dir.exist?(permissions_list_dir)
+  FileUtils.mkdir_p(permissions_list_dir)
 
   # Create JSON document in '.data/policy_permissions_list' directory
-  File.open("#{permissions_list_dir}/master_policy_permissions_list.json", "w") do |f|
-    f.write(JSON.pretty_generate(master_policy_permissions_doc))
-  end
+  File.write("#{permissions_list_dir}/master_policy_permissions_list.json", json_output)
 
   # Create YAML document in '.data/policy_permissions_list' directory
-  File.open("#{permissions_list_dir}/master_policy_permissions_list.yaml", "w") do |f|
-    # Write YAML document
-    f.write(master_policy_permissions_doc.to_yaml)
-  end
+  File.write("#{permissions_list_dir}/master_policy_permissions_list.yaml", master_policy_permissions_doc.to_yaml)
 
   # Create CSV document in '.data/policy_permissions_list' directory
+  csv_provider_names = PROVIDER_NAMES.merge("oracle" => "Oracle Cloud")
+
   CSV.open("#{permissions_list_dir}/master_policy_permissions_list.csv", "w") do |f|
     # Write CSV headers
     f << [ "Name", "Version", "Provider", "Permission/Role", "Required", "Read Only" ]
@@ -447,34 +424,7 @@ if $PROGRAM_NAME == __FILE__
 
       # Iterate through each provider and permission to create rows
       value[:providers].each do |provider|
-        provider_name = ""
-
-        case provider[:name]
-        when "aws"
-          provider_name = "AWS"
-        when "azure_rm"
-          provider_name = "Azure Resource Manager"
-        when "azure_storage"
-          provider_name = "Azure Storage"
-        when "azure_ea_china"
-          provider_name = "Azure China Enterprise Agreement"
-        when "azure_graph"
-          provider_name = "Microsoft Graph"
-        when "gce"
-          provider_name = "Google Cloud"
-        when "oracle"
-          provider_name = "Oracle Cloud"
-        when "flexera"
-          provider_name = "Flexera"
-        when "turbonomic"
-          provider_name = "Turbonomic"
-        when "github"
-          provider_name = "GitHub"
-        when "servicenow"
-          provider_name = "ServiceNow"
-        when "okta"
-          provider_name = "Okta"
-        end
+        provider_name = csv_provider_names.fetch(provider[:name], "")
 
         provider[:permissions].each do |permission|
           f << [value["name"], value["version"], provider_name, permission["name"], permission["required"], permission["read_only"]]
@@ -485,16 +435,15 @@ if $PROGRAM_NAME == __FILE__
 
   # Create PDF documents in '.data/policy_permissions_list' directory
   logo_svg = Base64.strict_encode64(File.read('tools/policy_master_permission_generation/flexera_logo.svg'))
-  font = Base64.strict_encode64(File.binread('tools/policy_master_permission_generation/source-sans-pro-regular.ttf'))
 
   aws_values = values.select { |v| v["name"].include?("AWS") || v["name"].include?("Amazon") }
   azure_values = values.select { |v| v["name"].include?("Azure") || v["name"].include?("AKS") || v["name"].include?("Microsoft") }
   google_values = values.select { |v| v["name"].include?("Google") || v["name"].include?("GCP") || v["name"].include?("GCE") }
   oracle_values = values.select { |v| v["name"].include?("Oracle") || v["name"].include?("OCI") }
 
-  generate_pdf(values, "Master", "master_policy_permissions_list", permissions_list_dir, logo_svg, font)
-  generate_pdf(aws_values, "AWS", "master_policy_permissions_list_aws", permissions_list_dir, logo_svg, font)
-  generate_pdf(azure_values, "Azure", "master_policy_permissions_list_azure", permissions_list_dir, logo_svg, font)
-  generate_pdf(google_values, "Google", "master_policy_permissions_list_google", permissions_list_dir, logo_svg, font)
-  generate_pdf(oracle_values, "Oracle", "master_policy_permissions_list_oracle", permissions_list_dir, logo_svg, font)
+  generate_pdf(values, "Master", "master_policy_permissions_list", permissions_list_dir, logo_svg)
+  generate_pdf(aws_values, "AWS", "master_policy_permissions_list_aws", permissions_list_dir, logo_svg)
+  generate_pdf(azure_values, "Azure", "master_policy_permissions_list_azure", permissions_list_dir, logo_svg)
+  generate_pdf(google_values, "Google", "master_policy_permissions_list_google", permissions_list_dir, logo_svg)
+  generate_pdf(oracle_values, "Oracle", "master_policy_permissions_list_oracle", permissions_list_dir, logo_svg)
 end
